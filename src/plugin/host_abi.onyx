@@ -28,6 +28,7 @@ HostContext :: struct {
     pending_spawn:     str; // Queued plugin ID to spawn outside dispatch
     pending_cmd_id:    str;
     file_opened_dirty: bool;
+    redraw_requested:  bool; // host_request_redraw(); consumed by the frame loop
 }
 
 g_host_ctx: HostContext;
@@ -142,7 +143,7 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
         }
 
         case 3 { // host_request_redraw()
-            // Immediate mode renders every frame; no-op
+            g_host_ctx.redraw_requested = true;
         }
 
         case 4 { // host_notify(severity, msg_ptr, msg_len)
