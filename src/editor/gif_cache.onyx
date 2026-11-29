@@ -205,9 +205,12 @@ gif_cache_request :: (url: str) -> &GifEntry {
     return &g_gif_cache[g_gif_cache.count - 1];
 }
 
-gif_cache_update :: (dt: f32) {
-    if !g_gif_inited do return;
+/// Advances downloads and playback. Returns true when a GIF becomes ready,
+/// fails, or shows a new frame — the host should present in that case.
+gif_cache_update :: (dt: f32) -> bool {
+    if !g_gif_inited do return false;
 
+    changed := false;
     for &e in g_gif_cache {
         if e.state == .Downloading && e.proc_handle != 0 {
             code: i32 = 0;
@@ -219,6 +222,7 @@ gif_cache_update :: (dt: f32) {
                 } else {
                     e.state = .Failed;
                 }
+                changed = true;
             }
         } elseif e.state == .Ready && e.frame_count > 1 && e.has_img && e.has_tex && e.frame_buf.count > 0 {
             e.timer += dt;
@@ -229,9 +233,25 @@ gif_cache_update :: (dt: f32) {
                 fp := core.cptr(u8).{ data = e.img.data.data + offset };
                 fp->read(e.frame_buf);
                 raylib.UpdateTexture(e.tex, e.frame_buf.data);
+                changed = true;
             }
         }
     }
+    return changed;
+}
+
+/// Seconds until the next visible GIF frame, or a long delay when nothing is playing.
+gif_cache_next_frame_in :: () -> f32 {
+    best := 1.0f;
+    if !g_gif_inited do return best;
+    for &e in g_gif_cache {
+        if e.state == .Ready && e.frame_count > 1 && e.has_img && e.has_tex && e.frame_buf.count > 0 {
+            remain := 0.045f - e.timer;
+            if remain < 0.0f do remain = 0.0f;
+            if remain < best do best = remain;
+        }
+    }
+    return best;
 }
 
 gif_display_dims :: (e: &GifEntry, max_w: f32 = 280.0f, max_h: f32 = 150.0f) -> (w: f32, h: f32) {

@@ -12,6 +12,26 @@ use odit.abi
 use odit.wm
 use odit.lsp
 
+// Per-line lex + prefix widths. Rebuilt when the buffer version or font changes
+// so cursor, selection, and hit-testing stay on the same pixels as the glyphs.
+CachedSpan :: struct {
+    start: i32;
+    end:   i32;
+    kind:  TokenKind;
+    x:     f32;
+}
+
+LineLayout :: struct {
+    built:      bool;
+    version:    u32;
+    font_size:  f32;
+    font_id:    u32;
+    span_count: i32;
+    spans:      [128] CachedSpan;
+    prefix_x:   [..] f32;
+    width:      f32;
+}
+
 EditorView :: struct {
     buf:             TextBuffer;
     motion:          MotionState;
@@ -30,6 +50,7 @@ EditorView :: struct {
     last_version:    u32;
     last_line:       i32;
     last_col:        i32;
+    line_layouts:    [..] LineLayout;
 }
 
 EditorUpdateEvents :: struct {
@@ -40,6 +61,7 @@ EditorUpdateEvents :: struct {
     req_definition:         bool;
     req_completion:         bool;
     toggle_breakpoint_line: u32;
+    gif_advanced:           bool;
 }
 
 editor_sync_settings :: (ed: &EditorView) {
@@ -69,7 +91,71 @@ editor_init :: (ed: &EditorView) {
     ed.last_version    = ed.buf.version;
     ed.last_line       = 0;
     ed.last_col        = 0;
+    ed.line_layouts    = make([..] LineLayout);
     editor_sync_settings(ed);
+}
+
+#local
+layout_font_id :: () -> u32 {
+    return theme.g_theme.font_mono.texture.id;
+}
+
+#local
+layout_prefix :: (lay: &LineLayout, col: i32) -> f32 {
+    if lay.prefix_x.count == 0 do return 0.0f;
+    if col < 0 do col = 0;
+    if col >= lay.prefix_x.count do col = lay.prefix_x.count - 1;
+    return lay.prefix_x[col];
+}
+
+/// Pixel width of `lines[li][0 .. col]` at the current font. Builds the line cache on miss.
+editor_prefix_px :: (ed: &EditorView, li: i32, col: i32) -> f32 {
+    if li < 0 || li >= ed.buf.lines.count do return 0.0f;
+    return layout_prefix(ensure_line_layout(ed, li), col);
+}
+
+#local
+ensure_line_layout :: (ed: &EditorView, li: i32) -> &LineLayout {
+    while ed.line_layouts.count <= li {
+        slot: LineLayout;
+        ed.line_layouts << slot;
+    }
+    lay := &ed.line_layouts[li];
+    font_id := layout_font_id();
+    if lay.built && lay.version == ed.buf.version && lay.font_size == ed.font_size && lay.font_id == font_id {
+        return lay;
+    }
+
+    if lay.built do delete(&lay.prefix_x);
+    lay.prefix_x = make([..] f32);
+
+    line_bytes := &ed.buf.lines[li];
+    line_str := str.{ line_bytes.data, line_bytes.count };
+
+    lay.prefix_x << 0.0f;
+    for c in 1 .. (line_str.count + 1) {
+        lay.prefix_x << theme.measure_text(line_str[0 .. c], ed.font_size);
+    }
+
+    spans: [128] TokenSpan;
+    n := 0;
+    if line_str.count > 0 {
+        n = lex_onyx_line(line_str, spans);
+    }
+    lay.span_count = n;
+    for si in 0 .. n {
+        sp := spans[si];
+        x := 0.0f;
+        if sp.start >= 0 && sp.start < lay.prefix_x.count do x = lay.prefix_x[sp.start];
+        lay.spans[si] = .{ sp.start, sp.end, sp.kind, x };
+    }
+
+    lay.width = lay.prefix_x[lay.prefix_x.count - 1];
+    lay.built     = true;
+    lay.version   = ed.buf.version;
+    lay.font_size = ed.font_size;
+    lay.font_id   = font_id;
+    return lay;
 }
 
 editor_mode_label :: (ed: &EditorView) -> str {
@@ -114,10 +200,9 @@ editor_ensure_cursor_visible_x :: (ed: &EditorView, view_w: f32) {
     if ed.buf.cursor_line < 0 || ed.buf.cursor_line >= ed.buf.lines.count do return;
 
     ln := &ed.buf.lines[ed.buf.cursor_line];
-    ls := str.{ ln.data, ln.count };
-    col := ed.buf.cursor_col if ed.buf.cursor_col <= ls.count else ls.count;
+    col := ed.buf.cursor_col if ed.buf.cursor_col <= ln.count else ln.count;
     if col < 0 do col = 0;
-    cx := theme.measure_text(ls[0 .. col], ed.font_size);
+    cx := editor_prefix_px(ed, ed.buf.cursor_line, col);
 
     pad_x := ed.char_width * 2.5f;
     if pad_x > code_w * 0.35f do pad_x = code_w * 0.35f;
@@ -174,12 +259,11 @@ mouse_pos_to_line_col :: (ed: &EditorView, rect: wm.PaneRect, mpos: raylib.Vecto
     rel_x := (mpos.x - (rect.x + ed.gutter_width + 8.0f)) + ed.scroll_x;
     clicked_col: i32 = 0;
     if clicked_line >= 0 && clicked_line < ed.buf.lines.count && rel_x > 0.0f {
-        ln_b := &ed.buf.lines[clicked_line];
-        ln_s := str.{ ln_b.data, ln_b.count };
+        lay := ensure_line_layout(ed, clicked_line);
         best_col: i32 = 0;
         best_dist: f32 = rel_x;
-        for c in 1 .. (ln_s.count + 1) {
-            px := theme.measure_text(ln_s[0 .. c], ed.font_size);
+        for c in 1 .. lay.prefix_x.count {
+            px := lay.prefix_x[c];
             d := px - rel_x;
             if d < 0.0f do d = -d;
             if d < best_dist {
@@ -196,7 +280,7 @@ mouse_pos_to_line_col :: (ed: &EditorView, rect: wm.PaneRect, mpos: raylib.Vecto
 editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, block_input: bool, lsp_c: &lsp.LspClient = null) -> EditorUpdateEvents {
     ev: EditorUpdateEvents;
     ed.blink_timer += dt;
-    gif_cache_update(dt);
+    ev.gif_advanced = gif_cache_update(dt);
     editor_sync_settings(ed);
 
     if block_input do return ev;
@@ -721,7 +805,6 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
     if code_clip_w < 1.0f do code_clip_w = 1.0f;
 
     code_x := rect.x + ed.gutter_width + 8.0f - ed.scroll_x;
-    spans: [128] TokenSpan;
 
     cur_screen_x := code_x;
     cur_screen_y := rect.y + 6.0f;
@@ -774,6 +857,7 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
         // Syntax-highlighted source line (each span positioned by exact prefix width so cursor never drifts!)
         line_bytes := &ed.buf.lines[li];
         line_str := str.{ line_bytes.data, line_bytes.count };
+        lay := ensure_line_layout(ed, li);
 
         // Selection highlight rectangle
         if has_sel && li >= sel_sl && li <= sel_el {
@@ -784,8 +868,8 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
                 c1 := sel_ec if li == sel_el else line_str.count;
                 if c0 > line_str.count do c0 = line_str.count;
                 if c1 > line_str.count do c1 = line_str.count;
-                sx0 := code_x + theme.measure_text(line_str[0 .. c0], ed.font_size);
-                sx1 := code_x + theme.measure_text(line_str[0 .. c1], ed.font_size);
+                sx0 := code_x + layout_prefix(lay, c0);
+                sx1 := code_x + layout_prefix(lay, c1);
                 if li < sel_el || (c0 == c1 && line_str.count == 0) do sx1 += ed.char_width * 0.6f;
                 if sx1 > sx0 {
                     theme.draw_rect(sx0, ly - 1.0f, sx1 - sx0, ed.line_height, theme.get_color(.BgSelection));
@@ -794,16 +878,13 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
         }
         line_end_x := code_x;
         if line_str.count > 0 {
-            n_spans := lex_onyx_line(line_str, spans);
-            for si in 0 .. n_spans {
-                sp := spans[si];
+            for si in 0 .. lay.span_count {
+                sp := lay.spans[si];
                 chunk := line_str[sp.start .. sp.end];
-                sx := code_x + theme.measure_text(line_str[0 .. sp.start], ed.font_size);
-                theme.draw_text(sx, ly + 1.0f, chunk, ed.font_size, token_color(sp.kind));
+                theme.draw_text(code_x + sp.x, ly + 1.0f, chunk, ed.font_size, token_color(sp.kind));
             }
-            lw := theme.measure_text(line_str, ed.font_size);
-            if lw > max_vis_line_w do max_vis_line_w = lw;
-            line_end_x = code_x + lw;
+            if lay.width > max_vis_line_w do max_vis_line_w = lay.width;
+            line_end_x = code_x + lay.width;
         }
 
         // Diagnostic underlines & inline message from Onyx LSP
@@ -814,7 +895,7 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
                     c0 := cast(i32) d.column - 1;
                     if c0 < 0 do c0 = 0;
                     if c0 > line_str.count do c0 = line_str.count;
-                    ux := code_x + theme.measure_text(line_str[0 .. c0], ed.font_size);
+                    ux := code_x + layout_prefix(lay, c0);
                     uw := cast(f32) (d.length if d.length > 0 else 1) * ed.char_width;
                     if uw < ed.char_width do uw = ed.char_width;
                     raylib.DrawLineEx(.{ ux, ly + ed.line_height - 2.0f }, .{ ux + uw, ly + ed.line_height - 2.0f }, 2.0f, theme.rgba_to_rl(d_col));
@@ -853,8 +934,8 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
 
         // Cursor rendering
         if li == ed.buf.cursor_line {
-            prefix := line_str[0 .. ed.buf.cursor_col] if ed.buf.cursor_col <= line_str.count else line_str;
-            cur_x := code_x + theme.measure_text(prefix, ed.font_size);
+            cur_col := ed.buf.cursor_col if ed.buf.cursor_col <= line_str.count else line_str.count;
+            cur_x := code_x + layout_prefix(lay, cur_col);
             cur_screen_x = cur_x;
             cur_screen_y = ly;
             if focused && (cast(i32) (ed.blink_timer * 2.0f) % 2) == 0 {

@@ -101,9 +101,39 @@ g_sounds_inited: bool = false;
 
 g_ui: UiContext;
 
+/// Advances caret blink and animated textures outside of drawing.
+/// Returns true when an animated texture stepped to a new frame.
+ui_tick :: (dt: f32) -> bool {
+    g_ui.blink_timer += dt;
+    advanced := false;
+    for &slot in g_ui.textures {
+        if slot.in_use && slot.is_anim && slot.frame_count > 1 {
+            slot.frame_timer += dt;
+            if slot.frame_timer >= 0.08f {
+                slot.frame_timer = 0.0f;
+                slot.current_frame = (slot.current_frame + 1) % slot.frame_count;
+                advanced = true;
+            }
+        }
+    }
+    return advanced;
+}
+
+/// Seconds until the next plugin animated-texture frame, or a long delay when none are playing.
+ui_next_anim_in :: () -> f32 {
+    best := 1.0f;
+    for &slot in g_ui.textures {
+        if slot.in_use && slot.is_anim && slot.frame_count > 1 {
+            remain := 0.08f - slot.frame_timer;
+            if remain < 0.0f do remain = 0.0f;
+            if remain < best do best = remain;
+        }
+    }
+    return best;
+}
+
 ui_begin_frame :: (dt: f32, capture_keys_for_plugins: bool) {
     g_ui.dt = dt;
-    g_ui.blink_timer += dt;
     g_ui.tooltip_text = "";
 
     mpos := raylib.GetMousePosition();
@@ -157,17 +187,6 @@ ui_begin_frame :: (dt: f32, capture_keys_for_plugins: bool) {
         if g_ui.key_escape {
             g_ui.focused_input_win = 0;
             g_ui.focused_input_id = 0;
-        }
-    }
-
-    // Advance animated texture timers
-    for &slot in g_ui.textures {
-        if slot.in_use && slot.is_anim && slot.frame_count > 1 {
-            slot.frame_timer += dt;
-            if slot.frame_timer >= 0.08 {
-                slot.frame_timer = 0.0;
-                slot.current_frame = (slot.current_frame + 1) % slot.frame_count;
-            }
         }
     }
 }

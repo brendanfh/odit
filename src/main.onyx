@@ -892,6 +892,51 @@ run_headless_selftest :: () {
     println("[odit] PASS: All 9 WASM plugins + Onyx LSP + WAT Disassembly + Live Debugger self-test succeeded!");
 }
 
+// Idle plugins still render at this rate so `proc_poll` inside `odit_plugin_render` keeps running.
+IDLE_PLUGIN_TICK :: 0.25;
+
+blink_phase :: (t: f32) -> i32 {
+    return cast(i32) (t * 2.0f) % 2;
+}
+
+// Caret phase flips every 0.5s (`blink_timer * 2` crosses an integer).
+seconds_until_blink :: (t: f32) -> f64 {
+    phase := t * 2.0f;
+    frac := phase - cast(f32) cast(i32) phase;
+    if frac < 0.0001f do return 0.5;
+    return cast(f64) ((1.0f - frac) * 0.5f);
+}
+
+any_key_edge :: () -> bool {
+    i := 1;
+    while i < 350 {
+        k := cast(raylib.KeyboardKey) i;
+        if raylib.IsKeyPressed(k) || raylib.IsKeyPressedRepeat(k) do return true;
+        i += 1;
+    }
+    return false;
+}
+
+pointer_or_key_dirty :: (prev_x, prev_y: f32) -> bool {
+    if raylib.IsWindowResized() do return true;
+    m := raylib.GetMousePosition();
+    dx := m.x - prev_x;
+    dy := m.y - prev_y;
+    // Ignore sub-pixel noise so a still cursor does not force a present.
+    if dx * dx + dy * dy >= 0.25f do return true;
+    if raylib.GetMouseWheelMove() != 0.0 do return true;
+    if raylib.IsMouseButtonPressed(.LEFT) || raylib.IsMouseButtonReleased(.LEFT) do return true;
+    if raylib.IsMouseButtonPressed(.RIGHT) || raylib.IsMouseButtonReleased(.RIGHT) do return true;
+    if raylib.IsMouseButtonPressed(.MIDDLE) || raylib.IsMouseButtonReleased(.MIDDLE) do return true;
+    if any_key_edge() do return true;
+    return false;
+}
+
+min_f64 :: (a, b: f64) -> f64 {
+    if a < b do return a;
+    return b;
+}
+
 render_plugin_pane :: (
     pane: &wm.PluginPane,
     mpos: raylib.Vector2,
@@ -1002,7 +1047,10 @@ main :: (args: [] cstr) {
 
     raylib.SetTraceLogLevel(.WARNING);
     raylib.InitWindow(1440, 900, "Onyx Editor (odit) — Modular WASM IDE");
-    raylib.SetWindowState(raylib.ConfigFlags.WINDOW_RESIZABLE | .VSYNC_HINT);
+    // Resizable only. macOS OpenGL vsync busy-waits inside CGLFlushDrawable, so the
+    // frame cap stays on SetTargetFPS (usleep) and idle waits can release the core.
+    raylib.SetWindowState(raylib.ConfigFlags.WINDOW_RESIZABLE);
+    defer raylib.CloseWindow();
 
     raylib.SetTargetFPS(settings.g_settings.target_fps);
     raylib.SetExitKey(.NULL); // Allow Esc for modal Normal mode & Command Palette
@@ -1053,41 +1101,70 @@ main :: (args: [] cstr) {
         wm.wm_notify(&g_app.window_mgr, 3, "WASM runtime failed to initialize (check libwasmer.so)");
     }
 
+    // Present the first frame, then only when input, animation, or a 4 Hz plugin tick asks.
+    prev_mouse_x: f32 = -1.0f;
+    prev_mouse_y: f32 = -1.0f;
+    prev_window_focused := raylib.IsWindowFocused();
+    next_safety_tick := 0.0;
+    must_present := true;
+    loop_clock := raylib.GetTime();
+
     while !raylib.WindowShouldClose() {
         alloc.clear_temp_allocator();
 
-        // Spawn at most one queued startup plugin per frame so Raylib keeps
+        now := raylib.GetTime();
+        dt64 := now - loop_clock;
+        if dt64 < 0.0 do dt64 = 0.0;
+        loop_clock = now;
+        dt := cast(f32) dt64;
+
+        ed_blink_before := blink_phase(g_app.ed.blink_timer);
+        ui_blink_before := blink_phase(ui.g_ui.blink_timer);
+        toast_before := g_app.window_mgr.toast_timer;
+        hover_before := g_app.lsp_client.hover_visible;
+        comp_before := g_app.lsp_client.comp_open;
+        scroll_x_before := g_app.ed.scroll_x;
+        scroll_y_before := g_app.ed.scroll_y;
+        overlay_before := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
+
+        // Spawn at most one queued startup plugin per wakeup so Raylib keeps
         // pumping OS/window-manager events smoothly without "Not Responding".
+        spawned_plugin := false;
         if g_app.startup_queue.count > 0 {
             next_p := g_app.startup_queue[0];
             Array.remove_at(&g_app.startup_queue, 0);
             spawn_plugin_from_wasm(next_p);
             str.free(next_p);
+            spawned_plugin = true;
         }
 
-        dt := raylib.GetFrameTime();
         screen_w := cast(f32) raylib.GetScreenWidth();
         screen_h := cast(f32) raylib.GetScreenHeight();
         ctrl := raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL);
 
-        // Non-blocking Onyx LSP poll every frame
+        // Non-blocking Onyx LSP poll every wakeup (pipes drain even when we do not draw).
+        lsp_visual := false;
         if lsp.lsp_poll(&g_app.lsp_client, dt) {
             txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
             lsp.lsp_did_open(&g_app.lsp_client, g_app.ed.buf.path, txt);
             wm.wm_notify(&g_app.window_mgr, 1, "Onyx LSP connected");
+            lsp_visual = true;
         }
         if g_app.lsp_client.change_pending && g_app.lsp_client.change_timer <= 0.0f {
             txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
             lsp.lsp_flush_change(&g_app.lsp_client, txt);
+            lsp_visual = true;
         }
         if g_app.lsp_client.diagnostics_dirty {
             g_app.lsp_client.diagnostics_dirty = false;
             sync_diagnostic_gutter_markers();
             broadcast_event(.DiagnosticsUpdated, .DiagnosticsUpdated, g_app.ed.buf.path);
+            lsp_visual = true;
         }
         if g_app.lsp_client.symbols_dirty {
             g_app.lsp_client.symbols_dirty = false;
             broadcast_event(.SymbolsUpdated, .SymbolsUpdated, g_app.lsp_client.symbols_path);
+            lsp_visual = true;
         }
         if g_app.lsp_client.pending_jump {
             loc := g_app.lsp_client.pending_jump->unwrap();
@@ -1095,6 +1172,7 @@ main :: (args: [] cstr) {
             if open_file_in_editor(loc.path, cast(i32) loc.line, cast(i32) loc.column) {
                 wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Jumped to {}:{}", loc.path, loc.line));
             }
+            lsp_visual = true;
         }
 
         // Global shortcuts: Ctrl+P Palette, Ctrl+O Fuzzy File Finder, Ctrl+, Settings, F8 Next Diag, Ctrl+=/+/- /0 Zoom, Ctrl+Tab focus
@@ -1174,6 +1252,7 @@ main :: (args: [] cstr) {
         if closed_wid > 0 {
             close_plugin_window(closed_wid);
             wm.wm_save_layout(&g_app.window_mgr);
+            lsp_visual = true;
         }
 
         // Focus routing: clear plugin text input focus when main editor is focused
@@ -1182,6 +1261,9 @@ main :: (args: [] cstr) {
         if editor_focused do ui.ui_clear_focused_input();
         editor_mouse_blocked := overlay_open || wm.wm_is_busy(&g_app.window_mgr) ||
                                 wm.wm_point_over_floating(&g_app.window_mgr, mpos.x, mpos.y);
+
+        // Caret blink and plugin GIF timers advance even when this wakeup does not draw.
+        ui_anim_advanced := ui.ui_tick(dt);
 
         // Update core code editor
         ed_ev := editor.editor_update(&g_app.ed, g_app.window_mgr.editor_content, editor_focused, dt, editor_mouse_blocked, &g_app.lsp_client);
@@ -1222,6 +1304,63 @@ main :: (args: [] cstr) {
             broadcast_event(.CursorMoved, .CursorMoved, .{ cast([&] u8) &cur, sizeof abi.EditorCursor });
         }
 
+        // Poll the debugger every wakeup so IPC is not stuck behind the 4 Hz safety tick.
+        services.dbg_poll();
+        dbg_visual := false;
+        if services.g_dbg.markers_dirty {
+            services.g_dbg.markers_dirty = false;
+            sync_debug_gutter_markers();
+            dbg_visual = true;
+        }
+        if services.g_dbg.dirty {
+            services.g_dbg.dirty = false;
+            dbg_visual = true;
+            if services.g_dbg.status == .Paused && services.g_dbg.current_line > 0 && services.g_dbg.source_path.count > 0 {
+                if !str.equal(services.g_dbg.source_path, g_app.ed.buf.path) {
+                    open_file_in_editor(services.g_dbg.source_path, cast(i32) services.g_dbg.current_line, 1);
+                } else {
+                    editor.buffer_set_cursor_1based(&g_app.ed.buf, cast(i32) services.g_dbg.current_line, 1);
+                    editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
+                }
+            }
+            dbg_js := services.dbg_get_state_json(context.temp_allocator);
+            broadcast_event(.DebugStateChanged, .DebugStateChanged, dbg_js);
+        }
+
+        overlay_now := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
+        toast_now := g_app.window_mgr.toast_timer;
+        toast_edge := (toast_before > 0.0f && toast_now <= 0.0f) || (toast_before <= 0.0f && toast_now > 0.0f);
+        mpos_now := raylib.GetMousePosition();
+
+        visual := must_present || spawned_plugin || dbg_visual || lsp_visual || toast_edge || ui_anim_advanced || ed_ev.gif_advanced;
+        must_present = false;
+        if pointer_or_key_dirty(prev_mouse_x, prev_mouse_y) do visual = true;
+        if wm.wm_is_busy(&g_app.window_mgr) do visual = true;
+        if g_app.ed.mouse_selecting && raylib.IsMouseButtonDown(.LEFT) do visual = true;
+        if editor_focused && ed_blink_before != blink_phase(g_app.ed.blink_timer) do visual = true;
+        if ui.ui_has_focused_input() && ui_blink_before != blink_phase(ui.g_ui.blink_timer) do visual = true;
+        if hover_before != g_app.lsp_client.hover_visible || comp_before != g_app.lsp_client.comp_open do visual = true;
+        if scroll_x_before != g_app.ed.scroll_x || scroll_y_before != g_app.ed.scroll_y do visual = true;
+        if overlay_before != overlay_now do visual = true;
+        if ed_ev.buffer_modified || ed_ev.buffer_saved || ed_ev.cursor_moved do visual = true;
+        if ed_ev.req_hover || ed_ev.req_definition || ed_ev.req_completion do visual = true;
+        if ed_ev.toggle_breakpoint_line > 0 do visual = true;
+        if plugin.g_host_ctx.redraw_requested {
+            plugin.g_host_ctx.redraw_requested = false;
+            visual = true;
+        }
+        win_focused := raylib.IsWindowFocused();
+        if win_focused != prev_window_focused do visual = true;
+        prev_window_focused = win_focused;
+        prev_mouse_x = mpos_now.x;
+        prev_mouse_y = mpos_now.y;
+
+        if now >= next_safety_tick {
+            visual = true;
+            next_safety_tick = now + IDLE_PLUGIN_TICK;
+        }
+
+        if visual {
         // Begin Raylib frame
         raylib.BeginDrawing();
         raylib.ClearBackground(theme.get_rl(.BgBase));
@@ -1344,34 +1483,14 @@ main :: (args: [] cstr) {
             plugin.g_host_ctx.file_opened_dirty = false;
             broadcast_event(.ActiveFileChanged, .ActiveFileChanged, g_app.ed.buf.path);
             wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Opened {}", g_app.ed.buf.path));
-        }
-
-        // Poll live debugger child process & TCP IPC non-blockingly every frame
-        services.dbg_poll();
-
-        // Sync Live Debugger gutter markers & broadcast DebugStateChanged to plugins
-        if services.g_dbg.markers_dirty {
-            services.g_dbg.markers_dirty = false;
-            sync_debug_gutter_markers();
-        }
-        if services.g_dbg.dirty {
-            services.g_dbg.dirty = false;
-            if services.g_dbg.status == .Paused && services.g_dbg.current_line > 0 && services.g_dbg.source_path.count > 0 {
-                if !str.equal(services.g_dbg.source_path, g_app.ed.buf.path) {
-                    open_file_in_editor(services.g_dbg.source_path, cast(i32) services.g_dbg.current_line, 1);
-                } else {
-                    editor.buffer_set_cursor_1based(&g_app.ed.buf, cast(i32) services.g_dbg.current_line, 1);
-                    editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
-                }
-            }
-            dbg_js := services.dbg_get_state_json(context.temp_allocator);
-            broadcast_event(.DebugStateChanged, .DebugStateChanged, dbg_js);
+            must_present = true;
         }
 
         // Draw Settings modal overlay (if open)
         s_act := ui.settings_view_update_and_draw(&g_app.settings_view, screen_w, screen_h);
         if s_act == .Changed || s_act == .Reset {
             apply_live_settings();
+            must_present = true;
             if s_act == .Reset do wm.wm_notify(&g_app.window_mgr, 1, "Settings reset to defaults");
         } elseif s_act == .OpenJsonFile {
             if !os.file_exists(settings.g_settings_path) do settings.settings_save();
@@ -1387,6 +1506,7 @@ main :: (args: [] cstr) {
             plugin.g_host_ctx.pending_spawn = "";
             path := core.tprintf("{}/{}.wasm", g_app.plugins_dir, pid);
             if os.file_exists(path) do spawn_plugin_from_wasm(path);
+            must_present = true;
         }
         if plugin.g_host_ctx.pending_cmd_id.count > 0 {
             cid := plugin.g_host_ctx.pending_cmd_id;
@@ -1397,10 +1517,30 @@ main :: (args: [] cstr) {
                     break;
                 }
             }
+            must_present = true;
         }
 
         ui.ui_draw_tooltip();
         raylib.EndDrawing();
+        } else {
+            // Last swapped image stays on screen. Sleep at most one active frame,
+            // sooner if a caret blink, GIF, or the 4 Hz plugin tick comes first.
+            // EndDrawing is what polls on present frames — do not poll twice.
+            fps := settings.g_settings.target_fps;
+            if fps < 1 do fps = 60;
+            sleep_for := 1.0 / cast(f64) fps;
+            sleep_for = min_f64(sleep_for, next_safety_tick - raylib.GetTime());
+            if editor_focused do sleep_for = min_f64(sleep_for, seconds_until_blink(g_app.ed.blink_timer));
+            if ui.ui_has_focused_input() do sleep_for = min_f64(sleep_for, seconds_until_blink(ui.g_ui.blink_timer));
+            if g_app.window_mgr.toast_timer > 0.0f {
+                sleep_for = min_f64(sleep_for, cast(f64) g_app.window_mgr.toast_timer);
+            }
+            sleep_for = min_f64(sleep_for, cast(f64) editor.gif_cache_next_frame_in());
+            sleep_for = min_f64(sleep_for, cast(f64) ui.ui_next_anim_in());
+            if sleep_for < 0.001 do sleep_for = 0.001;
+            raylib.WaitTime(sleep_for);
+            raylib.PollInputEvents();
+        }
     }
 
     // Unload GPU/plugin resources and close the window first so the UI disappears immediately.
