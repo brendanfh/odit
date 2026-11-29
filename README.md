@@ -2,6 +2,8 @@
 
 > **"Window = WASM Plugin"** — A fast, hackable desktop IDE for the [Onyx programming language](https://onyxlang.io), written in **Onyx** and **Raylib** (`pkg-raylib`), where every tool window and inspector is a sandboxed WebAssembly (`.wasm`) mini-app loaded dynamically at runtime.
 
+![ODIT Png](/docs/odit.png)
+
 ---
 
 ## Highlights
