@@ -30,6 +30,8 @@ EditorView :: struct {
     last_version:    u32;
     last_line:       i32;
     last_col:        i32;
+    line_layouts:    [..] LineLayout;
+    nav:             NavHistory;
 }
 
 EditorUpdateEvents :: struct {
@@ -69,6 +71,8 @@ editor_init :: (ed: &EditorView) {
     ed.last_version    = ed.buf.version;
     ed.last_line       = 0;
     ed.last_col        = 0;
+    ed.line_layouts    = make([..] LineLayout);
+    nav_init(&ed.nav);
     editor_sync_settings(ed);
 }
 
@@ -223,7 +227,11 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
         }
     }
 
-    // Mouse click: toggle breakpoint if clicking in gutter, else place cursor / double-click word / triple-click line
+    // Mouse click: toggle breakpoint if clicking in gutter, else place cursor / double-click word / triple-click line.
+    // A click that moves 10 or more lines is a jump (Go Back can return here).
+    track_pointer_nav := false;
+    pointer_from_line := ed.buf.cursor_line;
+    pointer_from_col  := ed.buf.cursor_col;
     if hovered && raylib.IsMouseButtonPressed(.LEFT) {
         if lsp_c != null {
             lsp_c.hover_visible = false;
@@ -244,6 +252,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
             ed.last_click_col  = clicked_col;
 
             shift_click := raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT);
+            if !(ed.click_count == 1 && shift_click) do track_pointer_nav = true;
             if ed.click_count == 2 {
                 ed.buf.cursor_line = clicked_line;
                 ed.buf.cursor_col  = clicked_col;
@@ -298,6 +307,9 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
                 buffer_clear_selection(&ed.buf);
             }
         }
+    }
+    if track_pointer_nav {
+        nav_remember_pointer_jump(&ed.nav, ed.buf.path, pointer_from_line, pointer_from_col, ed.buf.cursor_line, ed.buf.cursor_col);
     }
 
     if !focused do return ev;

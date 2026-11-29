@@ -23,6 +23,7 @@ package main
 #load "./../src/editor/motions.onyx"
 #load "./../src/editor/lexer.onyx"
 #load "./../src/editor/gif_cache.onyx"
+#load "./../src/editor/nav_history.onyx"
 
 use core { os, alloc }
 use test
@@ -712,6 +713,105 @@ main :: () {
     // Helix `Ctrl+C` toggles line comment
     editor.motion_handle_ctrl_key(&m, &buf, 'c', 20);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "// two three");
+}
+
+// -----------------------------------------------------------------------------
+// Navigation history (Go Back / Go Forward)
+// -----------------------------------------------------------------------------
+
+@test.tag.{"editor"}
+@test.it.{"Jump history returns to a definition and forward again, then drops the forward list"}
+(t: &test.T) {
+    h: editor.NavHistory;
+    editor.nav_init(&h);
+
+    // Go to definition: main.onyx:4 -> buffer.onyx:90, even one line away.
+    t->expect_true(editor.nav_record_jump(&h, "src/main.onyx", 3, 4, "src/main.onyx", 4, 1));
+    t->expect_eq(h.locs.count, 2);
+    t->expect_true(editor.nav_back(&h, "src/main.onyx", 4, 1));
+    t->expect_eq(h.locs[h.index].path, "src/main.onyx");
+    t->expect_eq(h.locs[h.index].line, 3);
+    t->expect_eq(h.locs[h.index].col, 4);
+    t->expect_true(editor.nav_forward(&h, "src/main.onyx", 3, 4));
+    t->expect_eq(h.locs[h.index].line, 4);
+    t->expect_eq(h.locs[h.index].col, 1);
+
+    // A second jump, then scrolling away, then back to the call site.
+    t->expect_true(editor.nav_record_jump(&h, "src/main.onyx", 4, 1, "src/editor/buffer.onyx", 90, 2));
+    // Caret drifted 6 lines below the definition before Go Back.
+    t->expect_true(editor.nav_back(&h, "src/editor/buffer.onyx", 96, 8));
+    t->expect_eq(h.locs[h.index].path, "src/main.onyx");
+    t->expect_eq(h.locs[h.index].line, 4);
+    // Forward restores the drifted caret, which is where you actually were.
+    t->expect_true(editor.nav_forward(&h, "src/main.onyx", 4, 1));
+    t->expect_eq(h.locs[h.index].path, "src/editor/buffer.onyx");
+    t->expect_eq(h.locs[h.index].line, 96);
+    t->expect_eq(h.locs[h.index].col, 8);
+
+    // Back to the oldest spot, then a new jump discards the forward list.
+    t->expect_true(editor.nav_back(&h, "src/editor/buffer.onyx", 96, 8));
+    t->expect_true(editor.nav_back(&h, "src/main.onyx", 4, 1));
+    t->expect_eq(h.index, 0);
+    t->expect_false(editor.nav_back(&h, "src/main.onyx", 3, 4));
+    t->expect_eq(h.index, 0);
+    t->expect_true(editor.nav_record_jump(&h, "src/main.onyx", 3, 4, "src/editor/view.onyx", 40, 0));
+    t->expect_false(editor.nav_forward(&h, "src/editor/view.onyx", 40, 0));
+    t->expect_eq(h.locs.count, 2);
+    t->expect_eq(h.locs[0].line, 3);
+    t->expect_eq(h.locs[1].path, "src/editor/view.onyx");
+
+    // Standing still is not a jump.
+    t->expect_false(editor.nav_record_jump(&h, "src/editor/view.onyx", 40, 0, "src/editor/view.onyx", 40, 0));
+    t->expect_eq(h.locs.count, 2);
+}
+
+@test.tag.{"editor"}
+@test.it.{"Pointer clicks within 10 lines are not jumps; farther clicks are"}
+(t: &test.T) {
+    h: editor.NavHistory;
+    editor.nav_init(&h);
+
+    editor.nav_remember_pointer_jump(&h, "src/main.onyx", 10, 0, 18, 4);
+    t->expect_eq(h.locs.count, 0);
+
+    editor.nav_remember_pointer_jump(&h, "src/main.onyx", 10, 2, 30, 1);
+    t->expect_eq(h.locs.count, 2);
+    t->expect_eq(h.locs[0].line, 10);
+    t->expect_eq(h.locs[0].col, 2);
+    t->expect_eq(h.locs[1].line, 30);
+    t->expect_true(editor.nav_back(&h, "src/main.onyx", 30, 1));
+    t->expect_eq(h.locs[h.index].line, 10);
+    t->expect_true(editor.nav_forward(&h, "src/main.onyx", 10, 2));
+    t->expect_eq(h.locs[h.index].line, 30);
+}
+
+@test.tag.{"editor"}
+@test.it.{"Jump history keeps the newest 64 locations and definition marks"}
+(t: &test.T) {
+    h: editor.NavHistory;
+    editor.nav_init(&h);
+
+    t->expect_true(editor.nav_record_jump(&h, "a.onyx", 0, 0, "a.onyx", 100, 0));
+    line := 100;
+    for _ in 0 .. 70 {
+        next := line + 100;
+        t->expect_true(editor.nav_record_jump(&h, "a.onyx", line, 0, "a.onyx", next, 0));
+        line = next;
+    }
+    t->expect_eq(h.locs.count, editor.NAV_HISTORY_CAP);
+    t->expect_eq(h.index, editor.NAV_HISTORY_CAP - 1);
+    t->expect_eq(h.locs[0].line, 800);
+    t->expect_eq(h.locs[h.index].line, line);
+
+    editor.nav_set_mark(&h.def_mark, "src/main.onyx", 12, 3);
+    mark := editor.nav_take_mark(&h.def_mark);
+    t->expect_true(mark.valid);
+    t->expect_eq(mark.path, "src/main.onyx");
+    t->expect_eq(mark.line, 12);
+    t->expect_eq(mark.col, 3);
+    again := editor.nav_take_mark(&h.def_mark);
+    t->expect_false(again.valid);
+    if mark.path.count > 0 do str.free(mark.path);
 }
 
 main :: () {
