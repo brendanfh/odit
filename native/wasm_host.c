@@ -13,18 +13,16 @@
 #define ONYX_LIBRARY_NAME odit_wasm_host
 #include <onyx_library.h>
 
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1148,7 +1146,18 @@ ONYX_DEF(native_proc_kill, (INT), (INT)) {
     if (p->state == 1 && p->pid > 0) {
         kill(p->pid, SIGTERM);
         int status = 0;
-        waitpid(p->pid, &status, 0);
+        int reaped = 0;
+        for (int i = 0; i < 50; i++) {
+            pid_t r = waitpid(p->pid, &status, WNOHANG);
+            if (r == p->pid) { reaped = 1; break; }
+            usleep(1000);
+        }
+        // `onyx run --debug` catches SIGTERM and turns it into a VM pause,
+        // so the child keeps running until it is killed.
+        if (!reaped) {
+            kill(p->pid, SIGKILL);
+            waitpid(p->pid, &status, 0);
+        }
         p->state = 4;
     }
     p->in_use = 0;
@@ -1157,122 +1166,144 @@ ONYX_DEF(native_proc_kill, (INT), (INT)) {
 }
 
 // -----------------------------------------------------------------------------
-// Live Debugger Non-Blocking Loopback TCP IPC Server (`127.0.0.1:<ephemeral>`)
+// Live Debugger Non-Blocking Unix-Socket Client
+// The OVM runtime (`onyx run --debug`) listens; odit connects.
+// native_dbg_connect -> 1 connected, 0 not yet, -1 hard error.
 // -----------------------------------------------------------------------------
 
-static int g_dbg_listen_fd = -1;
-static int g_dbg_client_fd = -1;
+static int g_dbg_fd = -1;
+static int g_dbg_connecting = 0;
 
-static void dbg_close_fds(void) {
-    if (g_dbg_client_fd >= 0) { close(g_dbg_client_fd); g_dbg_client_fd = -1; }
-    if (g_dbg_listen_fd >= 0) { close(g_dbg_listen_fd); g_dbg_listen_fd = -1; }
+static void dbg_close_fd(void) {
+    if (g_dbg_fd >= 0) {
+        close(g_dbg_fd);
+        g_dbg_fd = -1;
+    }
+    g_dbg_connecting = 0;
 }
 
-// native_dbg_server_start() -> i32 (assigned TCP port, or -1 on error)
-ONYX_DEF(native_dbg_server_start, (), (INT)) {
-    dbg_close_fds();
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+static int dbg_finish_connect(void) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(g_dbg_fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        dbg_close_fd();
+        return -1;
+    }
+    if (err == 0) {
+        g_dbg_connecting = 0;
+        return 1;
+    }
+    if (err == EINPROGRESS || err == EALREADY || err == EAGAIN || err == EWOULDBLOCK) {
+        return 0;
+    }
+    dbg_close_fd();
+    if (err == ENOENT || err == ECONNREFUSED || err == ECONNRESET) return 0;
+    return -1;
+}
+
+// native_host_pid() -> i32
+ONYX_DEF(native_host_pid, (), (INT)) {
+    results->data[0] = WASM_I32_VAL((int32_t)getpid());
+    return NULL;
+}
+
+// native_dbg_connect(path_ptr, path_len) -> i32
+ONYX_DEF(native_dbg_connect, (PTR, INT), (INT)) {
+    if (g_dbg_fd >= 0 && g_dbg_connecting) {
+        results->data[0] = WASM_I32_VAL(dbg_finish_connect());
+        return NULL;
+    }
+    if (g_dbg_fd >= 0) {
+        results->data[0] = WASM_I32_VAL(1);
+        return NULL;
+    }
+
+    const uint8_t *raw = (const uint8_t *)ONYX_PTR(params->data[0].of.i32);
+    int path_len = params->data[1].of.i32;
+    struct sockaddr_un addr;
+    if (!raw || path_len <= 0 || path_len >= (int)sizeof(addr.sun_path)) {
+        results->data[0] = WASM_I32_VAL(-1);
+        return NULL;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, raw, (size_t)path_len);
+    addr.sun_path[path_len] = '\0';
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         results->data[0] = WASM_I32_VAL(-1);
         return NULL;
     }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0; // kernel picks free ephemeral port
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
-        close(fd);
-        results->data[0] = WASM_I32_VAL(-1);
-        return NULL;
-    }
-
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
-        close(fd);
-        results->data[0] = WASM_I32_VAL(-1);
-        return NULL;
-    }
-
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
-    g_dbg_listen_fd = fd;
-    results->data[0] = WASM_I32_VAL((int32_t)ntohs(addr.sin_port));
-    return NULL;
-}
-
-// native_dbg_server_accept() -> i32 (1=connected, 0=pending, -1=error)
-ONYX_DEF(native_dbg_server_accept, (), (INT)) {
-    if (g_dbg_client_fd >= 0) {
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        g_dbg_fd = fd;
+        g_dbg_connecting = 0;
         results->data[0] = WASM_I32_VAL(1);
         return NULL;
     }
-    if (g_dbg_listen_fd < 0) {
-        results->data[0] = WASM_I32_VAL(-1);
+    if (errno == EINPROGRESS || errno == EALREADY) {
+        g_dbg_fd = fd;
+        g_dbg_connecting = 1;
+        results->data[0] = WASM_I32_VAL(0);
         return NULL;
     }
-    int cfd = accept(g_dbg_listen_fd, NULL, NULL);
-    if (cfd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            results->data[0] = WASM_I32_VAL(0);
-        } else {
-            results->data[0] = WASM_I32_VAL(-1);
-        }
+    close(fd);
+    if (errno == ENOENT || errno == ECONNREFUSED || errno == EAGAIN || errno == EWOULDBLOCK) {
+        results->data[0] = WASM_I32_VAL(0);
         return NULL;
     }
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    int fl = fcntl(cfd, F_GETFL, 0);
-    if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-    g_dbg_client_fd = cfd;
-    results->data[0] = WASM_I32_VAL(1);
+    results->data[0] = WASM_I32_VAL(-1);
     return NULL;
 }
 
-// native_dbg_server_read(out_ptr, out_cap) -> i32 (>0 bytes, 0=EAGAIN, -1=EOF/closed)
-ONYX_DEF(native_dbg_server_read, (PTR, INT), (INT)) {
+// native_dbg_read(out_ptr, out_cap) -> i32 (>0 bytes, 0=EAGAIN, -1=EOF/closed)
+ONYX_DEF(native_dbg_read, (PTR, INT), (INT)) {
     void *dst = ONYX_PTR(params->data[0].of.i32);
     int cap = params->data[1].of.i32;
-    if (g_dbg_client_fd < 0 || !dst || cap <= 0) {
-        results->data[0] = WASM_I32_VAL(-1);
+    if (g_dbg_fd < 0 || g_dbg_connecting || !dst || cap <= 0) {
+        results->data[0] = WASM_I32_VAL(g_dbg_fd < 0 ? -1 : 0);
         return NULL;
     }
-    ssize_t r = recv(g_dbg_client_fd, dst, (size_t)cap, 0);
+    ssize_t r = recv(g_dbg_fd, dst, (size_t)cap, 0);
     if (r > 0) {
         results->data[0] = WASM_I32_VAL((int32_t)r);
     } else if (r == 0) {
-        close(g_dbg_client_fd);
-        g_dbg_client_fd = -1;
+        dbg_close_fd();
         results->data[0] = WASM_I32_VAL(-1);
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
         results->data[0] = WASM_I32_VAL(0);
     } else {
-        close(g_dbg_client_fd);
-        g_dbg_client_fd = -1;
+        dbg_close_fd();
         results->data[0] = WASM_I32_VAL(-1);
     }
     return NULL;
 }
 
-// native_dbg_server_write(src_ptr, src_len) -> i32
-ONYX_DEF(native_dbg_server_write, (PTR, INT), (INT)) {
+// native_dbg_write(src_ptr, src_len) -> i32
+ONYX_DEF(native_dbg_write, (PTR, INT), (INT)) {
     const uint8_t *src = (const uint8_t *)ONYX_PTR(params->data[0].of.i32);
     int len = params->data[1].of.i32;
-    if (g_dbg_client_fd < 0 || !src || len <= 0) {
+    if (g_dbg_fd < 0 || g_dbg_connecting || !src || len <= 0) {
         results->data[0] = WASM_I32_VAL(-1);
         return NULL;
     }
     int total = 0;
+    int spins = 0;
     while (total < len) {
-        ssize_t w = send(g_dbg_client_fd, src + total, (size_t)(len - total), MSG_NOSIGNAL);
+        ssize_t w = send(g_dbg_fd, src + total, (size_t)(len - total), MSG_NOSIGNAL);
         if (w > 0) {
             total += (int)w;
+            spins = 0;
         } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (++spins > 200) {
+                results->data[0] = WASM_I32_VAL(-1);
+                return NULL;
+            }
             usleep(1000);
         } else {
             results->data[0] = WASM_I32_VAL(-1);
@@ -1283,9 +1314,9 @@ ONYX_DEF(native_dbg_server_write, (PTR, INT), (INT)) {
     return NULL;
 }
 
-// native_dbg_server_close() -> void
-ONYX_DEF(native_dbg_server_close, (), ()) {
-    dbg_close_fds();
+// native_dbg_close() -> void
+ONYX_DEF(native_dbg_close, (), ()) {
+    dbg_close_fd();
     return NULL;
 }
 
@@ -1310,10 +1341,10 @@ ONYX_LIBRARY {
     ONYX_FUNC(native_proc_read)
     ONYX_FUNC(native_proc_poll)
     ONYX_FUNC(native_proc_kill)
-    ONYX_FUNC(native_dbg_server_start)
-    ONYX_FUNC(native_dbg_server_accept)
-    ONYX_FUNC(native_dbg_server_read)
-    ONYX_FUNC(native_dbg_server_write)
-    ONYX_FUNC(native_dbg_server_close)
+    ONYX_FUNC(native_host_pid)
+    ONYX_FUNC(native_dbg_connect)
+    ONYX_FUNC(native_dbg_read)
+    ONYX_FUNC(native_dbg_write)
+    ONYX_FUNC(native_dbg_close)
     NULL
 };

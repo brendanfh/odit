@@ -3,19 +3,17 @@ package odit.services
 // =============================================================================
 // Onyx Editor ("odit") — Real Live Onyx Debugger Service
 // =============================================================================
-// Runs the user's actual Onyx program inside a non-destructive shadow workspace
-// (`.odit/dbg_shadow/`) with scope-aware source instrumentation and a live
-// loopback TCP protocol (`127.0.0.1:<ephemeral>`).
+// Spawns `onyx run --debug --debug-socket <path>` and speaks the OVM binary
+// debug protocol (little-endian u32 messages, Unix socket). User source is
+// never copied or rewritten.
 //
 // Features:
-//   - 100% real Onyx execution: loops (`for`, `while`), `break`, `continue`,
-//     `if`/`elseif`/`else`, `switch`, recursion, `defer`, `use`, `--param`
-//     flags, indirect calls (`aoc.run()`), file I/O, and live stdout/stderr.
-//   - Real breakpoints across multiple files (dynamically synced mid-session).
-//   - Real Step Over (`F10`), Step Into (`F11`), Step Out (`Shift+F11`),
-//     Continue (`F5`), Pause, and Stop (`Shift+F5`).
-//   - Live local variable & parameter inspection with change highlighting,
-//     real call stack frames, program console output, and optional WAT view.
+//   - Real Onyx execution: loops, break/continue, switch, recursion, `--param`
+//     flags, and live stdout/stderr.
+//   - Breakpoints synced over the socket (clear a file, then set each line).
+//   - Step Over / Into / Out, Continue, Pause, and Stop.
+//   - Locals and call stack from TRACE + VARS, with change highlighting.
+//   - OVM disassembly from DISASM, stored in `wat_text` for the debugger pane.
 
 use core { package, os, Array, tprintf }
 use odit.abi
@@ -29,22 +27,47 @@ use odit.abi
     native_proc_poll        :: (handle: u32, out_exit_code: &i32) -> u32 ---
     native_proc_kill        :: (handle: u32) -> i32 ---
 
-    native_dbg_server_start  :: () -> i32 ---
-    native_dbg_server_accept :: () -> i32 ---
-    native_dbg_server_read   :: (out_ptr: rawptr, out_cap: i32) -> i32 ---
-    native_dbg_server_write  :: (src_ptr: rawptr, src_len: i32) -> i32 ---
-    native_dbg_server_close  :: () -> void ---
+    native_host_pid         :: () -> i32 ---
+    native_dbg_connect      :: (path_ptr: rawptr, path_len: i32) -> i32 ---
+    native_dbg_read         :: (out_ptr: rawptr, out_cap: i32) -> i32 ---
+    native_dbg_write        :: (src_ptr: rawptr, src_len: i32) -> i32 ---
+    native_dbg_close        :: () -> void ---
 }
 
 #local dbg_proc_spawn :: native_proc_spawn
 #local dbg_proc_read  :: native_proc_read
 #local dbg_proc_poll  :: native_proc_poll
 #local dbg_proc_kill  :: native_proc_kill
-#local dbg_srv_start  :: native_dbg_server_start
-#local dbg_srv_accept :: native_dbg_server_accept
-#local dbg_srv_read   :: native_dbg_server_read
-#local dbg_srv_write  :: native_dbg_server_write
-#local dbg_srv_close  :: native_dbg_server_close
+#local dbg_host_pid   :: native_host_pid
+#local dbg_connect    :: native_dbg_connect
+#local dbg_read       :: native_dbg_read
+#local dbg_write      :: native_dbg_write
+#local dbg_close      :: native_dbg_close
+
+// OVM debug protocol. Message ids and integers are little-endian u32s.
+CMD_RES     :: 1
+CMD_PAUSE   :: 2
+CMD_BRK     :: 3
+CMD_CLR_BRK :: 4
+CMD_STEP    :: 5
+CMD_TRACE   :: 6
+CMD_VARS    :: 8
+CMD_DISASM  :: 11
+
+EVT_NOP      :: 0
+EVT_BRK_HIT  :: 1
+EVT_PAUSE    :: 2
+EVT_RESPONSE :: cast(u32) -1
+
+PAUSE_ENTRY     :: 1
+PAUSE_STEP      :: 2
+PAUSE_EXCEPTION :: 3
+
+STEP_INTO :: 1
+STEP_OVER :: 3
+STEP_OUT  :: 4
+
+ALL_THREADS :: cast(u32) -1
 
 Breakpoint :: struct {
     path: str;
@@ -62,6 +85,23 @@ LiveVar :: struct {
     type:    str;
     value:   str;
     changed: bool;
+}
+
+PendingCmd :: struct {
+    id:   u32;
+    kind: u32;
+    done: bool;
+}
+
+DbgEvent :: struct {
+    kind:      u32;
+    thread_id: u32;
+    extra:     u32;
+}
+
+Rx :: struct {
+    pos: i32;
+    ok:  bool;
 }
 
 ParsedProc :: struct {
@@ -99,18 +139,27 @@ DebuggerState :: struct {
     output_lines:     [..] str;
     output_partial:   [..] u8;
 
-    // Live child process + TCP IPC state
+    // Live child process + OVM debug socket
     proc_handle:      u32;
-    tcp_port:         i32;
-    tcp_connected:    bool;
+    socket_path:      str;
+    connected:        bool;
+    thread_id:        u32;
+    current_ip:       u32;
+    next_msg_id:      u32;
+    session_seq:      u32;
+    in_handler:       bool;
     rx_buf:           [..] u8;
-    collecting_pause: bool;
+    pending:          [..] PendingCmd;
+    events:           [..] DbgEvent;
+    synced_files:     [..] str;
     pend_file:        str;
     pend_func:        str;
     pend_line:        u32;
     pend_reason:      str;
     pend_frames:      [..] LiveFrame;
     pend_vars:        [..] LiveVar;
+    tx_buf:           [..] u8;
+    id_buf:           [..] u32;
     buf_version:      u32;
 
     dirty:            bool;
@@ -120,6 +169,15 @@ DebuggerState :: struct {
 g_dbg: DebuggerState;
 
 dbg_init :: () {
+    if g_dbg.proc_handle != 0 {
+        dbg_proc_kill(g_dbg.proc_handle);
+        g_dbg.proc_handle = 0;
+    }
+    dbg_close();
+    if g_dbg.socket_path.count > 0 {
+        os.remove_file(g_dbg.socket_path);
+        str.free(g_dbg.socket_path);
+    }
     g_dbg.status           = .Idle;
     g_dbg.entry_path       = "";
     g_dbg.explicit_entry   = false;
@@ -145,16 +203,24 @@ dbg_init :: () {
     g_dbg.output_partial   = make([..] u8);
 
     g_dbg.proc_handle      = 0;
-    g_dbg.tcp_port         = -1;
-    g_dbg.tcp_connected    = false;
+    g_dbg.socket_path      = "";
+    g_dbg.connected        = false;
+    g_dbg.thread_id        = 0;
+    g_dbg.current_ip       = 0;
+    g_dbg.next_msg_id      = 1;
+    g_dbg.in_handler       = false;
     g_dbg.rx_buf           = make([..] u8, 2048);
-    g_dbg.collecting_pause = false;
+    g_dbg.pending          = make([..] PendingCmd);
+    g_dbg.events           = make([..] DbgEvent);
+    g_dbg.synced_files     = make([..] str);
     g_dbg.pend_file        = "";
     g_dbg.pend_func        = "";
     g_dbg.pend_line        = 0;
     g_dbg.pend_reason      = "";
     g_dbg.pend_frames      = make([..] LiveFrame);
     g_dbg.pend_vars        = make([..] LiveVar);
+    g_dbg.tx_buf           = make([..] u8, 512);
+    g_dbg.id_buf           = make([..] u32, 16);
     g_dbg.buf_version      = 0;
 
     g_dbg.dirty            = false;
@@ -181,14 +247,14 @@ dbg_toggle_breakpoint :: (path: str, line: u32) -> u32 {
             Array.remove_at(&g_dbg.breakpoints, i);
             g_dbg.dirty         = true;
             g_dbg.markers_dirty = true;
-            if g_dbg.tcp_connected do sync_breakpoints_to_child();
+            if g_dbg.connected do sync_breakpoints_to_child();
             return 0;
         }
     }
     g_dbg.breakpoints << .{ str.copy(path), line };
     g_dbg.dirty         = true;
     g_dbg.markers_dirty = true;
-    if g_dbg.tcp_connected do sync_breakpoints_to_child();
+    if g_dbg.connected do sync_breakpoints_to_child();
     return 1;
 }
 
@@ -199,7 +265,7 @@ dbg_clear_breakpoints :: () {
     Array.clear(&g_dbg.breakpoints);
     g_dbg.dirty         = true;
     g_dbg.markers_dirty = true;
-    if g_dbg.tcp_connected do sync_breakpoints_to_child();
+    if g_dbg.connected do sync_breakpoints_to_child();
 }
 
 dbg_get_breakpoints_json :: (path: str, allocator := context.temp_allocator) -> str {
@@ -477,139 +543,474 @@ parse_prog_args_after_dd :: (cmd_line: str, allocator := context.temp_allocator)
 }
 
 // -----------------------------------------------------------------------------
-// Shadow Workspace Builder & Live Process Lifecycle
+
+// -----------------------------------------------------------------------------
+// OVM Debug Socket Session
 // -----------------------------------------------------------------------------
 
 #local
-ensure_parent_dirs :: (path: str) {
-    for i in 1 .. path.count {
-        if path[i] == '/' {
-            dir := path[0 .. i];
-            if !os.Directory.exists(dir) do os.Directory.create(dir);
-        }
-    }
+put_u32 :: (v: u32) {
+    g_dbg.tx_buf << cast(u8) (v & 0xFF);
+    g_dbg.tx_buf << cast(u8) ((v >> 8) & 0xFF);
+    g_dbg.tx_buf << cast(u8) ((v >> 16) & 0xFF);
+    g_dbg.tx_buf << cast(u8) ((v >> 24) & 0xFF);
 }
 
 #local
-relative_to_shadow_root :: (rel_path: str, allocator := context.temp_allocator) -> str {
-    // Count `/` depth inside rel_path so e.g. `src/day1.onyx` -> `../__odit_dbg_rt.onyx`
-    out := make(dyn_str, 32, allocator);
-    for i in 0 .. rel_path.count {
-        if rel_path[i] == '/' do Array.concat(&out, "../");
-    }
-    Array.concat(&out, "__odit_dbg_rt.onyx");
-    return out;
+put_bytes :: (s: str) {
+    put_u32(cast(u32) s.count);
+    for i in 0 .. s.count do g_dbg.tx_buf << s[i];
 }
 
 #local
-prepare_shadow_workspace :: (entry_path: str, port: i32) -> (shadow_entry: str, ok: bool) {
-    is_abs := entry_path.count > 0 && entry_path[0] == '/';
-    shadow_root := "/tmp/odit_dbg_shadow" if is_abs else ".odit/dbg_shadow";
-
-    if !is_abs {
-        if !os.Directory.exists(".odit") do os.Directory.create(".odit");
+rx_u32 :: (r: &Rx) -> u32 {
+    if r.pos + 4 > g_dbg.rx_buf.count {
+        r.ok = false;
+        return 0;
     }
-    if !os.Directory.exists(shadow_root) do os.Directory.create(shadow_root);
+    b0 := cast(u32) g_dbg.rx_buf[r.pos];
+    b1 := cast(u32) g_dbg.rx_buf[r.pos + 1];
+    b2 := cast(u32) g_dbg.rx_buf[r.pos + 2];
+    b3 := cast(u32) g_dbg.rx_buf[r.pos + 3];
+    r.pos += 4;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
 
-    // 1. Write the live debugger TCP runtime
-    rt_path := tprintf("{}/__odit_dbg_rt.onyx", shadow_root);
-    rt_src  := generate_dbg_runtime_source(port, context.temp_allocator);
-    if !os.File.write_contents(rt_path, rt_src) {
+#local
+rx_u8 :: (r: &Rx) -> u8 {
+    if r.pos + 1 > g_dbg.rx_buf.count {
+        r.ok = false;
+        return 0;
+    }
+    b := g_dbg.rx_buf[r.pos];
+    r.pos += 1;
+    return b;
+}
+
+#local
+drop_rx :: (n: i32) {
+    if n <= 0 do return;
+    if n >= g_dbg.rx_buf.count {
+        Array.clear(&g_dbg.rx_buf);
+        return;
+    }
+    rem := g_dbg.rx_buf.count - n;
+    for i in 0 .. rem do g_dbg.rx_buf[i] = g_dbg.rx_buf[n + i];
+    g_dbg.rx_buf.count = rem;
+}
+
+#local
+take_str :: (r: &Rx) -> (s: str, ok: bool) {
+    n := rx_u32(r);
+    if !r.ok do return "", false;
+    if n > 1000000 {
+        r.ok = false;
         return "", false;
     }
-
-    // 2. Absolute standalone file (e.g. unit test in /tmp/foo.onyx)
-    if is_abs {
-        use raw := os.get_contents(entry_path);
-        if raw.count == 0 do return "", false;
-        instr := instrument_onyx_source(raw, entry_path, "./__odit_dbg_rt.onyx", true, context.temp_allocator);
-        dst := tprintf("{}/__entry.onyx", shadow_root);
-        if !os.File.write_contents(dst, instr) do return "", false;
-        return str.copy(dst, context.temp_allocator), true;
+    nbytes := cast(i32) n;
+    if r.pos + nbytes > g_dbg.rx_buf.count {
+        r.ok = false;
+        return "", false;
     }
-
-    // 3. Project workspace: symlink `lib` and `bin` so `#load "./../lib/packages"` works untouched!
-    if os.Directory.exists("lib") {
-        lib_link := tprintf("{}/lib", shadow_root);
-        if !os.Directory.exists(lib_link) {
-            os.File.symlink("../../lib", lib_link);
-        }
-    }
-    if os.Directory.exists("bin") {
-        bin_link := tprintf("{}/bin", shadow_root);
-        if !os.Directory.exists(bin_link) {
-            os.File.symlink("../../bin", bin_link);
-        }
-    }
-
-    // 4. Instrument all workspace `.onyx` files (skipping lib/, build/, .odit/)
-    ws_files := workspace_find_files(".", ".onyx", context.temp_allocator);
-    entry_done := false;
-
-    for rel in ws_files {
-        if str.starts_with(rel, "lib/") || str.starts_with(rel, "build/") || str.starts_with(rel, ".odit/") {
-            continue;
-        }
-        // Skip plugins/ and tests/ unless entry_path itself is inside them
-        if str.starts_with(rel, "plugins/") && !str.starts_with(entry_path, "plugins/") do continue;
-        if str.starts_with(rel, "tests/")   && !str.starts_with(entry_path, "tests/")   do continue;
-
-        use raw := os.get_contents(rel);
-        if raw.count == 0 do continue;
-        is_ent := str.equal(rel, entry_path);
-        if is_ent do entry_done = true;
-
-        rt_rel := relative_to_shadow_root(rel, context.temp_allocator);
-        instr := instrument_onyx_source(raw, rel, rt_rel, is_ent, context.temp_allocator);
-        dst := tprintf("{}/{}", shadow_root, rel);
-        ensure_parent_dirs(dst);
-        os.File.write_contents(dst, instr);
-    }
-
-    // Ensure entry_path itself is instrumented even if outside normal scan
-    if !entry_done {
-        use raw := os.get_contents(entry_path);
-        if raw.count == 0 do return "", false;
-        rt_rel := relative_to_shadow_root(entry_path, context.temp_allocator);
-        instr := instrument_onyx_source(raw, entry_path, rt_rel, true, context.temp_allocator);
-        dst := tprintf("{}/{}", shadow_root, entry_path);
-        ensure_parent_dirs(dst);
-        if !os.File.write_contents(dst, instr) do return "", false;
-    }
-
-    return tprintf("{}/{}", shadow_root, entry_path), true;
+    if nbytes == 0 do return "", true;
+    tmp := make([] u8, nbytes, context.temp_allocator);
+    for i in 0 .. nbytes do tmp[i] = g_dbg.rx_buf[r.pos + i];
+    r.pos += nbytes;
+    return str.copy(tmp), true;
 }
 
 #local
-send_tcp_line :: (s: str) {
-    if !g_dbg.tcp_connected || s.count == 0 do return;
-    dbg_srv_write(s.data, s.count);
+begin_batch :: () {
+    Array.clear(&g_dbg.tx_buf);
+    Array.clear(&g_dbg.id_buf);
+}
+
+#local
+enqueue_cmd :: (kind: u32) -> u32 {
+    id := g_dbg.next_msg_id;
+    if id == 0 || id == ALL_THREADS do id = 1;
+    g_dbg.next_msg_id = id + 1;
+    g_dbg.pending << .{ id, kind, false };
+    put_u32(id);
+    put_u32(kind);
+    g_dbg.id_buf << id;
+    return id;
+}
+
+#local
+pending_kind :: (id: u32) -> u32 {
+    for &p in g_dbg.pending {
+        if p.id == id do return p.kind;
+    }
+    return 0;
+}
+
+#local
+mark_pending_done :: (id: u32) {
+    for &p in g_dbg.pending {
+        if p.id == id {
+            p.done = true;
+            return;
+        }
+    }
+}
+
+#local
+batch_done :: () -> bool {
+    for i in 0 .. g_dbg.id_buf.count {
+        id := g_dbg.id_buf[i];
+        found := false;
+        for &p in g_dbg.pending {
+            if p.id == id && p.done do found = true;
+        }
+        if !found do return false;
+    }
+    return true;
+}
+
+#local
+file_listed :: (files: [..] str, path: str) -> bool {
+    for i in 0 .. files.count {
+        if str.equal(files[i], path) do return true;
+    }
+    return false;
+}
+
+#local
+append_breakpoint_cmds :: () {
+    files := make([..] str, 8, context.temp_allocator);
+    for i in 0 .. g_dbg.synced_files.count {
+        f := g_dbg.synced_files[i];
+        if !file_listed(files, f) do files << f;
+    }
+    for i in 0 .. g_dbg.breakpoints.count {
+        f := g_dbg.breakpoints[i].path;
+        if !file_listed(files, f) do files << f;
+    }
+    for i in 0 .. files.count {
+        enqueue_cmd(CMD_CLR_BRK);
+        put_bytes(files[i]);
+    }
+    for i in 0 .. g_dbg.breakpoints.count {
+        bp := &g_dbg.breakpoints[i];
+        enqueue_cmd(CMD_BRK);
+        put_bytes(bp.path);
+        put_u32(bp.line);
+    }
+
+    for i in 0 .. g_dbg.synced_files.count {
+        if g_dbg.synced_files[i].count > 0 do str.free(g_dbg.synced_files[i]);
+    }
+    Array.clear(&g_dbg.synced_files);
+    for i in 0 .. g_dbg.breakpoints.count {
+        f := g_dbg.breakpoints[i].path;
+        if file_listed(g_dbg.synced_files, f) do continue;
+        g_dbg.synced_files << str.copy(f);
+    }
+}
+
+#local
+read_socket :: () -> bool {
+    if !g_dbg.connected do return false;
+    tmp: [4096] u8;
+    got := false;
+    for _ in 0 .. 8 {
+        n := dbg_read(&tmp[0], tmp.count);
+        if n > 0 {
+            for i in 0 .. n do g_dbg.rx_buf << tmp[i];
+            got = true;
+        } elseif n < 0 {
+            g_dbg.connected = false;
+            break;
+        } else {
+            break;
+        }
+    }
+    return got;
+}
+
+#local
+write_batch :: () -> bool {
+    if !g_dbg.connected || g_dbg.tx_buf.count == 0 do return false;
+    n := dbg_write(g_dbg.tx_buf.data, g_dbg.tx_buf.count);
+    if n != g_dbg.tx_buf.count {
+        g_dbg.connected = false;
+        return false;
+    }
+    return true;
+}
+
+#local
+release_frames :: (frames: [..] LiveFrame) {
+    for i in 0 .. frames.count {
+        if frames[i].func.count > 0 do str.free(frames[i].func);
+        if frames[i].path.count > 0 do str.free(frames[i].path);
+    }
+}
+
+#local
+release_vars :: (vars: [..] LiveVar) {
+    for i in 0 .. vars.count {
+        if vars[i].name.count > 0  do str.free(vars[i].name);
+        if vars[i].type.count > 0  do str.free(vars[i].type);
+        if vars[i].value.count > 0 do str.free(vars[i].value);
+    }
+}
+
+#local
+parse_trace_body :: (r: &Rx, msg_id: u32) -> i32 {
+    count := rx_u32(r);
+    if !r.ok do return 0;
+    if count > 64 do return -1;
+    frames := make([..] LiveFrame, 8, context.temp_allocator);
+    first_ip: u32 = 0;
+    have_ip := false;
+    for _ in 0 .. count {
+        func, ok1 := take_str(r);
+        file, ok2 := take_str(r);
+        line := rx_u32(r);
+        ip := rx_u32(r);
+        if !ok1 || !ok2 || !r.ok {
+            if func.count > 0 do str.free(func);
+            if file.count > 0 do str.free(file);
+            release_frames(frames);
+            return 0;
+        }
+        if !have_ip {
+            first_ip = ip;
+            have_ip = true;
+        }
+        frames << .{ func, file, line };
+    }
+    release_frames(g_dbg.pend_frames);
+    Array.clear(&g_dbg.pend_frames);
+    for i in 0 .. frames.count {
+        g_dbg.pend_frames << .{ frames[i].func, frames[i].path, frames[i].line };
+    }
+    if have_ip do g_dbg.current_ip = first_ip;
+    mark_pending_done(msg_id);
+    drop_rx(r.pos);
+    return 1;
+}
+
+#local
+parse_vars_body :: (r: &Rx, msg_id: u32) -> i32 {
+    vars := make([..] LiveVar, 8, context.temp_allocator);
+    for _ in 0 .. 256 {
+        tag := rx_u32(r);
+        if !r.ok {
+            release_vars(vars);
+            return 0;
+        }
+        if tag == 1 do break;
+        if tag != 0 {
+            release_vars(vars);
+            return -1;
+        }
+        name, ok1 := take_str(r);
+        value, ok2 := take_str(r);
+        ty, ok3 := take_str(r);
+        _sym := rx_u32(r);
+        _child := rx_u8(r);
+        _addr := rx_u32(r);
+        if !ok1 || !ok2 || !ok3 || !r.ok {
+            if name.count > 0  do str.free(name);
+            if value.count > 0 do str.free(value);
+            if ty.count > 0    do str.free(ty);
+            release_vars(vars);
+            return 0;
+        }
+        vars << .{ name, ty, value, false };
+    }
+    release_vars(g_dbg.pend_vars);
+    Array.clear(&g_dbg.pend_vars);
+    for i in 0 .. vars.count {
+        g_dbg.pend_vars << .{ vars[i].name, vars[i].type, vars[i].value, false };
+    }
+    mark_pending_done(msg_id);
+    drop_rx(r.pos);
+    return 1;
+}
+
+#local
+parse_disasm_body :: (r: &Rx, msg_id: u32) -> i32 {
+    text := make([..] u8, 256, context.temp_allocator);
+    lines := 0;
+    for _ in 0 .. 64 {
+        tag := rx_u32(r);
+        if !r.ok do return 0;
+        if tag == 1 do break;
+        if tag != 0 do return -1;
+        instr, ok1 := take_str(r);
+        _line := rx_u32(r);
+        changed := rx_u8(r);
+        file := "";
+        okf := true;
+        if changed != 0 {
+            file, okf = take_str(r);
+        }
+        if !ok1 || !okf || !r.ok {
+            if instr.count > 0 do str.free(instr);
+            if file.count > 0 do str.free(file);
+            return 0;
+        }
+        if lines > 0 do text << cast(u8) '\n';
+        for i in 0 .. instr.count do text << instr[i];
+        if instr.count > 0 do str.free(instr);
+        if file.count > 0 do str.free(file);
+        lines += 1;
+    }
+    if g_dbg.wat_text.count > 0 do str.free(g_dbg.wat_text);
+    if text.count == 0 {
+        g_dbg.wat_text = "";
+    } else {
+        g_dbg.wat_text = str.copy(str.{ text.data, text.count });
+    }
+    g_dbg.wat_line_count = lines;
+    g_dbg.current_wat_line = 0 if lines > 0 else -1;
+    mark_pending_done(msg_id);
+    drop_rx(r.pos);
+    return 1;
+}
+
+#local
+parse_response :: (r: &Rx) -> i32 {
+    msg_id := rx_u32(r);
+    if !r.ok do return 0;
+    kind := pending_kind(msg_id);
+    if kind == CMD_RES || kind == CMD_CLR_BRK {
+        _b := rx_u8(r);
+        if !r.ok do return 0;
+        mark_pending_done(msg_id);
+        drop_rx(r.pos);
+        return 1;
+    }
+    if kind == CMD_PAUSE || kind == CMD_STEP {
+        mark_pending_done(msg_id);
+        drop_rx(r.pos);
+        return 1;
+    }
+    if kind == CMD_BRK {
+        _okb := rx_u8(r);
+        _id := rx_u32(r);
+        _line := rx_u32(r);
+        if !r.ok do return 0;
+        mark_pending_done(msg_id);
+        drop_rx(r.pos);
+        return 1;
+    }
+    if kind == CMD_TRACE do return parse_trace_body(r, msg_id);
+    if kind == CMD_VARS do return parse_vars_body(r, msg_id);
+    if kind == CMD_DISASM do return parse_disasm_body(r, msg_id);
+    return -1;
+}
+
+#local
+try_parse :: () -> i32 {
+    if g_dbg.rx_buf.count < 4 do return 0;
+    r := Rx.{ 0, true };
+    ev := rx_u32(&r);
+    if !r.ok do return 0;
+    if ev == EVT_NOP {
+        drop_rx(r.pos);
+        return 1;
+    }
+    if ev == EVT_BRK_HIT {
+        bp := rx_u32(&r);
+        tid := rx_u32(&r);
+        if !r.ok do return 0;
+        g_dbg.events << .{ EVT_BRK_HIT, tid, bp };
+        drop_rx(r.pos);
+        return 1;
+    }
+    if ev == EVT_PAUSE {
+        tid := rx_u32(&r);
+        reason := rx_u32(&r);
+        if !r.ok do return 0;
+        g_dbg.events << .{ EVT_PAUSE, tid, reason };
+        drop_rx(r.pos);
+        return 1;
+    }
+    if ev == EVT_RESPONSE do return parse_response(&r);
+    return -1;
+}
+
+#local
+parse_messages :: () -> i32 {
+    for _ in 0 .. 64 {
+        st := try_parse();
+        if st == 0 do return 0;
+        if st < 0 {
+            g_dbg.connected = false;
+            Array.clear(&g_dbg.rx_buf);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+#local
+pump_until_batch :: () -> bool {
+    for _ in 0 .. 1500 {
+        if batch_done() do return true;
+        got := read_socket();
+        if parse_messages() < 0 do return false;
+        if !g_dbg.connected do return false;
+        if g_dbg.proc_handle != 0 {
+            ec: i32 = 0;
+            pst := dbg_proc_poll(g_dbg.proc_handle, &ec);
+            if pst != 1 do return false;
+        }
+        if !got do os.sleep(1);
+    }
+    return batch_done();
 }
 
 #local
 sync_breakpoints_to_child :: () {
-    if !g_dbg.tcp_connected do return;
-    buf := make(dyn_str, 256, context.temp_allocator);
-    Array.concat(&buf, "CLRBP\n");
-    for &bp in g_dbg.breakpoints {
-        Array.concat(&buf, tprintf("BP\t{}\t{}\n", bp.path, bp.line));
+    if !g_dbg.connected do return;
+    begin_batch();
+    append_breakpoint_cmds();
+    if g_dbg.tx_buf.count == 0 do return;
+    if write_batch() do pump_until_batch();
+}
+
+#local
+send_control :: (kind: u32, gran: u32) -> bool {
+    if !g_dbg.connected do return false;
+    begin_batch();
+    if kind == CMD_RES || kind == CMD_STEP do append_breakpoint_cmds();
+    enqueue_cmd(kind);
+    tid := g_dbg.thread_id;
+    if tid == 0 do tid = 1;
+    if kind == CMD_STEP {
+        put_u32(gran);
+        put_u32(tid);
+    } elseif kind == CMD_RES {
+        put_u32(ALL_THREADS);
+    } elseif kind == CMD_PAUSE {
+        put_u32(tid);
     }
-    send_tcp_line(buf);
+    if !write_batch() do return false;
+    pump_until_batch();
+    return true;
+}
+
+#local
+fetch_disasm :: (ip: u32) {
+    if !g_dbg.connected do return;
+    begin_batch();
+    enqueue_cmd(CMD_DISASM);
+    put_u32(ip);
+    put_u32(24);
+    if write_batch() do pump_until_batch();
 }
 
 #local
 clear_live_arrays :: () {
-    for &v in g_dbg.locals {
-        if v.name.count > 0  do str.free(v.name);
-        if v.type.count > 0  do str.free(v.type);
-        if v.value.count > 0 do str.free(v.value);
-    }
+    release_vars(g_dbg.locals);
     Array.clear(&g_dbg.locals);
-
-    for &f in g_dbg.frames {
-        if f.func.count > 0 do str.free(f.func);
-        if f.path.count > 0 do str.free(f.path);
-    }
+    release_frames(g_dbg.frames);
     Array.clear(&g_dbg.frames);
 }
 
@@ -619,18 +1020,10 @@ clear_pending_pause :: () {
     if g_dbg.pend_func.count > 0   { str.free(g_dbg.pend_func);   g_dbg.pend_func = ""; }
     if g_dbg.pend_reason.count > 0 { str.free(g_dbg.pend_reason); g_dbg.pend_reason = ""; }
     g_dbg.pend_line = 0;
-    for &f in g_dbg.pend_frames {
-        if f.func.count > 0 do str.free(f.func);
-        if f.path.count > 0 do str.free(f.path);
-    }
+    release_frames(g_dbg.pend_frames);
     Array.clear(&g_dbg.pend_frames);
-    for &v in g_dbg.pend_vars {
-        if v.name.count > 0  do str.free(v.name);
-        if v.type.count > 0  do str.free(v.type);
-        if v.value.count > 0 do str.free(v.value);
-    }
+    release_vars(g_dbg.pend_vars);
     Array.clear(&g_dbg.pend_vars);
-    g_dbg.collecting_pause = false;
 }
 
 #local
@@ -677,80 +1070,6 @@ flush_output_partial :: () {
 }
 
 #local
-stop_live_session :: () {
-    if g_dbg.tcp_connected {
-        send_tcp_line("STOP\n");
-    }
-    dbg_srv_close();
-    g_dbg.tcp_connected = false;
-    g_dbg.tcp_port      = -1;
-
-    if g_dbg.proc_handle != 0 {
-        dbg_proc_kill(g_dbg.proc_handle);
-        g_dbg.proc_handle = 0;
-    }
-    Array.clear(&g_dbg.rx_buf);
-    clear_pending_pause();
-}
-
-#local
-parse_u32_s :: (s: str) -> u32 {
-    v: u32 = 0;
-    for i in 0 .. s.count {
-        c := s[i];
-        if c >= '0' && c <= '9' do v = v * 10 + cast(u32) (c - '0');
-    }
-    return v;
-}
-
-#local
-split_tabs :: (line: str, allocator := context.temp_allocator) -> [..] str {
-    parts := make([..] str, 8, allocator);
-    start := 0;
-    for i in 0 .. (line.count + 1) {
-        if i == line.count || line[i] == '\t' {
-            parts << line[start .. i];
-            start = i + 1;
-        }
-    }
-    return parts;
-}
-
-#local
-refresh_wat_cache_if_needed :: () {
-    if g_dbg.source_path.count == 0 || g_dbg.current_func.count == 0 do return;
-    if str.equal(g_dbg.source_path, g_dbg.last_wat_path) && str.equal(g_dbg.current_func, g_dbg.last_wat_func) {
-        return;
-    }
-    // Look up matching proc for WAT hint
-    use src := os.get_contents(g_dbg.source_path);
-    if src.count == 0 do return;
-    lines := split_lines(src, context.temp_allocator);
-    procs := parse_procs_in_source(lines, g_dbg.source_path, context.temp_allocator);
-    wat_hint := g_dbg.current_func;
-    for &p in procs {
-        if str.equal(p.name, g_dbg.current_func) {
-            wat_hint = p.wat_hint;
-            break;
-        }
-    }
-
-    wat_entry := g_dbg.entry_path if g_dbg.entry_path.count > 0 else g_dbg.source_path;
-    wat_txt, _fidx, ok, _err := wat_get_function_raw(wat_entry, wat_hint, g_dbg.buf_version, g_dbg.extra_args, g_dbg.explicit_entry);
-    if ok {
-        if g_dbg.wat_text.count > 0 do str.free(g_dbg.wat_text);
-        g_dbg.wat_text = str.copy(wat_txt);
-        wlines := split_lines(g_dbg.wat_text, context.temp_allocator);
-        g_dbg.wat_line_count   = wlines.count;
-        g_dbg.current_wat_line = 0;
-        if g_dbg.last_wat_path.count > 0 do str.free(g_dbg.last_wat_path);
-        if g_dbg.last_wat_func.count > 0 do str.free(g_dbg.last_wat_func);
-        g_dbg.last_wat_path = str.copy(g_dbg.source_path);
-        g_dbg.last_wat_func = str.copy(g_dbg.current_func);
-    }
-}
-
-#local
 commit_pause_snapshot :: () {
     if g_dbg.source_path.count > 0  do str.free(g_dbg.source_path);
     if g_dbg.current_func.count > 0 do str.free(g_dbg.current_func);
@@ -761,10 +1080,11 @@ commit_pause_snapshot :: () {
     g_dbg.current_line = g_dbg.pend_line;
     g_dbg.pause_reason = str.copy(g_dbg.pend_reason);
 
-    // Mark which locals changed compared to previous pause!
-    for &nv in g_dbg.pend_vars {
+    for i in 0 .. g_dbg.pend_vars.count {
+        nv := &g_dbg.pend_vars[i];
         nv.changed = true;
-        for &ov in g_dbg.locals {
+        for j in 0 .. g_dbg.locals.count {
+            ov := &g_dbg.locals[j];
             if str.equal(ov.name, nv.name) {
                 nv.changed = !str.equal(ov.value, nv.value);
                 break;
@@ -773,10 +1093,12 @@ commit_pause_snapshot :: () {
     }
 
     clear_live_arrays();
-    for &f in g_dbg.pend_frames {
+    for i in 0 .. g_dbg.pend_frames.count {
+        f := &g_dbg.pend_frames[i];
         g_dbg.frames << .{ str.copy(f.func), str.copy(f.path), f.line };
     }
-    for &v in g_dbg.pend_vars {
+    for i in 0 .. g_dbg.pend_vars.count {
+        v := &g_dbg.pend_vars[i];
         g_dbg.locals << .{ str.copy(v.name), str.copy(v.type), str.copy(v.value), v.changed };
     }
     clear_pending_pause();
@@ -787,43 +1109,85 @@ commit_pause_snapshot :: () {
 }
 
 #local
-handle_ipc_line :: (line: str) {
-    if line.count == 0 do return;
-    if str.equal(line, "HELLO") {
-        sync_breakpoints_to_child();
-        if g_dbg.breakpoints.count > 0 {
-            send_tcp_line("CONT\n");
-        } else {
-            send_tcp_line("INTO\n");
+pause_reason_text :: (is_brk: bool, reason: u32) -> str {
+    if is_brk do return "breakpoint";
+    if reason == PAUSE_ENTRY do return "entry";
+    if reason == PAUSE_STEP do return "step";
+    if reason == PAUSE_EXCEPTION do return "exception";
+    return "pause";
+}
+
+#local
+inspect_and_pause :: (reason: str) {
+    clear_pending_pause();
+    g_dbg.pend_reason = str.copy(reason);
+    g_dbg.current_ip = 0;
+
+    if g_dbg.connected {
+        begin_batch();
+        tid := g_dbg.thread_id;
+        if tid == 0 do tid = 1;
+        enqueue_cmd(CMD_TRACE);
+        put_u32(tid);
+        enqueue_cmd(CMD_VARS);
+        put_u32(0);
+        put_u32(tid);
+        put_u32(0);
+        if write_batch() do pump_until_batch();
+    }
+
+    if g_dbg.pend_frames.count > 0 {
+        f := &g_dbg.pend_frames[0];
+        g_dbg.pend_file = str.copy(f.path);
+        g_dbg.pend_func = str.copy(f.func);
+        g_dbg.pend_line = f.line;
+    }
+    if g_dbg.connected do fetch_disasm(g_dbg.current_ip);
+    commit_pause_snapshot();
+}
+
+#local
+on_debug_event :: (ev: DbgEvent) {
+    if ev.thread_id != 0 do g_dbg.thread_id = ev.thread_id;
+    is_brk := ev.kind == EVT_BRK_HIT;
+    is_entry := !is_brk && ev.extra == PAUSE_ENTRY;
+    if is_entry && g_dbg.breakpoints.count > 0 {
+        if send_control(CMD_RES, 0) {
+            g_dbg.status = .Running;
+            g_dbg.dirty = true;
         }
         return;
     }
+    inspect_and_pause(pause_reason_text(is_brk, ev.extra));
+}
 
-    parts := split_tabs(line, context.temp_allocator);
-    if parts.count == 0 do return;
-    tag := parts[0];
+#local
+handle_queued_events :: () {
+    if g_dbg.in_handler do return;
+    g_dbg.in_handler = true;
+    while g_dbg.events.count > 0 {
+        ev := g_dbg.events[0];
+        Array.remove_at(&g_dbg.events, 0);
+        on_debug_event(ev);
+    }
+    g_dbg.in_handler = false;
+}
 
-    if str.equal(tag, "PAUSE") && parts.count >= 6 {
-        clear_pending_pause();
-        g_dbg.collecting_pause = true;
-        g_dbg.pend_file   = str.copy(parts[1]);
-        g_dbg.pend_func   = str.copy(parts[2]);
-        g_dbg.pend_line   = parse_u32_s(parts[3]);
-        g_dbg.pend_reason = str.copy(parts[5]);
-    } elseif str.equal(tag, "FRAME") && parts.count >= 4 && g_dbg.collecting_pause {
-        g_dbg.pend_frames << .{ str.copy(parts[1]), str.copy(parts[2]), parse_u32_s(parts[3]) };
-    } elseif str.equal(tag, "VAR") && parts.count >= 4 && g_dbg.collecting_pause {
-        g_dbg.pend_vars << .{ str.copy(parts[1]), str.copy(parts[2]), str.copy(parts[3]), false };
-    } elseif str.equal(tag, "END") && g_dbg.collecting_pause {
-        commit_pause_snapshot();
+#local
+try_connect :: () {
+    if g_dbg.connected || g_dbg.socket_path.count == 0 || g_dbg.proc_handle == 0 do return;
+    rc := dbg_connect(g_dbg.socket_path.data, g_dbg.socket_path.count);
+    if rc == 1 {
+        g_dbg.connected = true;
+    } elseif rc < 0 && g_dbg.last_error.count == 0 {
+        g_dbg.last_error = str.copy("Failed to connect to the OVM debug socket");
+        g_dbg.dirty = true;
     }
 }
 
-/// Polls the live debugged child process (stdout/stderr + TCP IPC). Call once per frame!
-dbg_poll :: () {
+#local
+drain_stdio :: () {
     if g_dbg.proc_handle == 0 do return;
-
-    // 1. Drain child stdout & stderr into console log
     out_tmp: [4096] u8;
     for _ in 0 .. 8 {
         n1 := dbg_proc_read(g_dbg.proc_handle, 1, &out_tmp[0], out_tmp.count);
@@ -832,101 +1196,96 @@ dbg_poll :: () {
         if n2 > 0 do append_output_chunk(out_tmp[0 .. n2]);
         if n1 <= 0 && n2 <= 0 do break;
     }
+}
 
-    // 2. Accept TCP connection from instrumented child runtime
-    if !g_dbg.tcp_connected && g_dbg.tcp_port > 0 {
-        acc := dbg_srv_accept();
-        if acc == 1 {
-            g_dbg.tcp_connected = true;
-        }
+#local
+stop_live_session :: () {
+    dbg_close();
+    g_dbg.connected = false;
+    g_dbg.in_handler = false;
+    if g_dbg.proc_handle != 0 {
+        dbg_proc_kill(g_dbg.proc_handle);
+        g_dbg.proc_handle = 0;
     }
+    if g_dbg.socket_path.count > 0 {
+        os.remove_file(g_dbg.socket_path);
+        str.free(g_dbg.socket_path);
+        g_dbg.socket_path = "";
+    }
+    Array.clear(&g_dbg.rx_buf);
+    Array.clear(&g_dbg.pending);
+    Array.clear(&g_dbg.events);
+    clear_pending_pause();
+}
 
-    // 3. Read & dispatch incoming IPC lines non-blockingly
-    if g_dbg.tcp_connected {
-        ipc_tmp: [4096] u8;
-        for _ in 0 .. 16 {
-            r := dbg_srv_read(&ipc_tmp[0], ipc_tmp.count);
-            if r > 0 {
-                for i in 0 .. r do g_dbg.rx_buf << ipc_tmp[i];
-            } else {
-                if r < 0 do g_dbg.tcp_connected = false;
+#local
+note_process_exit :: (ec: i32) {
+    flush_output_partial();
+    dbg_close();
+    g_dbg.connected = false;
+    if g_dbg.proc_handle != 0 {
+        dbg_proc_kill(g_dbg.proc_handle);
+        g_dbg.proc_handle = 0;
+    }
+    if g_dbg.socket_path.count > 0 {
+        os.remove_file(g_dbg.socket_path);
+        str.free(g_dbg.socket_path);
+        g_dbg.socket_path = "";
+    }
+    g_dbg.exit_code = ec;
+    if ec != 0 {
+        if g_dbg.last_error.count > 0 do str.free(g_dbg.last_error);
+        err_msg := tprintf("Program exited with code {}", ec);
+        for l in g_dbg.output_lines {
+            tl := trim_s(l);
+            if str.contains(tl, "error:") || str.contains(tl, "Error") {
+                err_msg = tl;
                 break;
             }
         }
-        // Process all complete newline-delimited messages
-        while true {
-            nl := -1;
-            for i in 0 .. g_dbg.rx_buf.count {
-                if g_dbg.rx_buf[i] == '\n' { nl = i; break; }
-            }
-            if nl < 0 do break;
-            end := nl;
-            if end > 0 && g_dbg.rx_buf[end - 1] == '\r' do end -= 1;
-            ln := make([] u8, end, context.temp_allocator);
-            for k in 0 .. end do ln[k] = g_dbg.rx_buf[k];
-            rem := g_dbg.rx_buf.count - (nl + 1);
-            for k in 0 .. rem do g_dbg.rx_buf[k] = g_dbg.rx_buf[nl + 1 + k];
-            g_dbg.rx_buf.count = rem;
-            handle_ipc_line(str.{ ln.data, ln.count });
-        }
+        g_dbg.last_error = str.copy(err_msg);
     }
+    g_dbg.status           = .Exited;
+    g_dbg.current_line     = 0;
+    g_dbg.current_wat_line = -1;
+    g_dbg.dirty            = true;
+    g_dbg.markers_dirty    = true;
+}
 
-    // 4. Poll child process exit
+/// Polls the live debugged child (stdout/stderr + the OVM debug socket).
+dbg_poll :: () {
+    if g_dbg.proc_handle == 0 do return;
+
+    drain_stdio();
+    try_connect();
+    read_socket();
+    parse_messages();
+    handle_queued_events();
+
     ec: i32 = 0;
     st := dbg_proc_poll(g_dbg.proc_handle, &ec);
-    if st != 1 { // Not Running (Exited / Killed)
-        // Final drain of stdout/stderr
-        for _ in 0 .. 8 {
-            n1 := dbg_proc_read(g_dbg.proc_handle, 1, &out_tmp[0], out_tmp.count);
-            if n1 > 0 do append_output_chunk(out_tmp[0 .. n1]);
-            n2 := dbg_proc_read(g_dbg.proc_handle, 2, &out_tmp[0], out_tmp.count);
-            if n2 > 0 do append_output_chunk(out_tmp[0 .. n2]);
-            if n1 <= 0 && n2 <= 0 do break;
-        }
-        flush_output_partial();
-        dbg_proc_kill(g_dbg.proc_handle);
-        g_dbg.proc_handle   = 0;
-        dbg_srv_close();
-        g_dbg.tcp_connected = false;
-        g_dbg.tcp_port      = -1;
-        g_dbg.exit_code     = ec;
-
-        if ec != 0 {
-            if g_dbg.last_error.count > 0 do str.free(g_dbg.last_error);
-            // Extract first non-empty error line if available
-            err_msg := tprintf("Program exited with code {}", ec);
-            for l in g_dbg.output_lines {
-                tl := trim_s(l);
-                if str.contains(tl, "error:") || str.contains(tl, "Error") {
-                    err_msg = tl;
-                    break;
-                }
-            }
-            g_dbg.last_error = str.copy(err_msg);
-        }
-
-        g_dbg.status           = .Exited;
-        g_dbg.current_line     = 0;
-        g_dbg.current_wat_line = -1;
-        g_dbg.dirty            = true;
-        g_dbg.markers_dirty    = true;
+    if st != 1 {
+        drain_stdio();
+        note_process_exit(ec);
     }
 }
 
-/// Starts a real live Onyx debug session on `run_cmd_or_entry`.
+/// Starts a live Onyx debug session with `onyx run --debug`.
 dbg_start :: (run_cmd_or_entry: str, active_file: str, cursor_line: u32, buf_version: u32) -> i32 {
     stop_live_session();
     clear_live_arrays();
     clear_output();
     Array.clear(&g_dbg.line_map);
     if g_dbg.wat_text.count > 0      { str.free(g_dbg.wat_text);      g_dbg.wat_text = ""; }
-    if g_dbg.last_wat_path.count > 0 { str.free(g_dbg.last_wat_path); g_dbg.last_wat_path = ""; }
-    if g_dbg.last_wat_func.count > 0 { str.free(g_dbg.last_wat_func); g_dbg.last_wat_func = ""; }
-    if g_dbg.last_error.count > 0    { str.free(g_dbg.last_error);    g_dbg.last_error = ""; }
     g_dbg.current_line     = 0;
     g_dbg.current_wat_line = -1;
+    g_dbg.wat_line_count   = 0;
     g_dbg.exit_code        = 0;
+    g_dbg.thread_id        = 0;
+    g_dbg.current_ip       = 0;
+    g_dbg.next_msg_id      = 1;
     g_dbg.buf_version      = buf_version;
+    if g_dbg.last_error.count > 0 { str.free(g_dbg.last_error); g_dbg.last_error = ""; }
 
     parsed_entry, parsed_args, is_explicit := dbg_parse_run_command(run_cmd_or_entry, context.temp_allocator);
     parsed_prog := parse_prog_args_after_dd(run_cmd_or_entry, context.temp_allocator);
@@ -934,7 +1293,6 @@ dbg_start :: (run_cmd_or_entry: str, active_file: str, cursor_line: u32, buf_ver
     eff_entry := parsed_entry if parsed_entry.count > 0 else active_file;
     if eff_entry.count == 0 do eff_entry = "src/main.onyx";
 
-    // If user didn't pass an explicit entry and active file lacks `main ::`, fall back to `src/main.onyx`
     if !is_explicit {
         use check_src := os.get_contents(eff_entry);
         if !str.contains(check_src, "main ::") {
@@ -955,37 +1313,30 @@ dbg_start :: (run_cmd_or_entry: str, active_file: str, cursor_line: u32, buf_ver
     Array.clear(&g_dbg.prog_args);
     for a in parsed_prog do g_dbg.prog_args << str.copy(a);
 
-    // 1. Start loopback TCP debug server
-    port := dbg_srv_start();
-    if port <= 0 {
-        g_dbg.last_error = str.copy("Failed to bind local debugger TCP server");
-        g_dbg.status = .Idle;
-        g_dbg.dirty = true;
-        return cast(i32) abi.AbiError.ProcessFailed;
-    }
-    g_dbg.tcp_port      = port;
-    g_dbg.tcp_connected = false;
+    g_dbg.session_seq += 1;
+    sock := tprintf("/tmp/odit-debug-{}-{}", dbg_host_pid(), g_dbg.session_seq);
+    g_dbg.socket_path = str.copy(sock);
 
-    // 2. Instrument shadow workspace
-    shadow_entry, prep_ok := prepare_shadow_workspace(g_dbg.entry_path, port);
-    if !prep_ok {
-        dbg_srv_close();
-        g_dbg.tcp_port   = -1;
-        g_dbg.last_error = str.copy(tprintf("Failed to instrument '{}'", g_dbg.entry_path));
-        g_dbg.status     = .Idle;
-        g_dbg.dirty      = true;
-        return cast(i32) abi.AbiError.NotFound;
-    }
-
-    // 3. Build `onyx run --no-colors [extra_args...] <shadow_entry> [-- prog_args...]`
     onyx_exe := resolve_onyx_executable();
     arg_buf := make(dyn_str, 256, context.temp_allocator);
-    Array.concat(&arg_buf, "run\n--no-colors\n");
+    Array.concat(&arg_buf, "run\n--no-colors\n--debug\n--debug-socket\n");
+    Array.concat(&arg_buf, g_dbg.socket_path);
+    Array.concat(&arg_buf, "\n");
+    skip_next := false;
     for a in g_dbg.extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if str.equal(a, "--debug") do continue;
+        if str.equal(a, "--debug-socket") {
+            skip_next = true;
+            continue;
+        }
         Array.concat(&arg_buf, a);
         Array.concat(&arg_buf, "\n");
     }
-    Array.concat(&arg_buf, shadow_entry);
+    Array.concat(&arg_buf, g_dbg.entry_path);
     if g_dbg.prog_args.count > 0 {
         Array.concat(&arg_buf, "\n--");
         for pa in g_dbg.prog_args {
@@ -997,11 +1348,13 @@ dbg_start :: (run_cmd_or_entry: str, active_file: str, cursor_line: u32, buf_ver
     cwd := ".";
     ph := dbg_proc_spawn(onyx_exe.data, onyx_exe.count, arg_buf.data, arg_buf.count, cwd.data, cwd.count);
     if ph == 0 {
-        dbg_srv_close();
-        g_dbg.tcp_port   = -1;
+        if g_dbg.socket_path.count > 0 {
+            str.free(g_dbg.socket_path);
+            g_dbg.socket_path = "";
+        }
         g_dbg.last_error = str.copy("Failed to spawn onyx process");
-        g_dbg.status     = .Idle;
-        g_dbg.dirty      = true;
+        g_dbg.status = .Idle;
+        g_dbg.dirty = true;
         return cast(i32) abi.AbiError.ProcessFailed;
     }
 
@@ -1030,50 +1383,46 @@ dbg_command :: (cmd: abi.DebugCommand, buf_version: u32) -> i32 {
 
     switch cmd {
         case .Continue {
-            if !g_dbg.tcp_connected do return cast(i32) abi.AbiError.NotReady;
-            sync_breakpoints_to_child();
-            send_tcp_line("CONT\n");
+            if !send_control(CMD_RES, 0) do return cast(i32) abi.AbiError.NotReady;
             g_dbg.status        = .Running;
             g_dbg.dirty         = true;
             g_dbg.markers_dirty = true;
         }
         case .StepOver {
-            if !g_dbg.tcp_connected do return cast(i32) abi.AbiError.NotReady;
-            sync_breakpoints_to_child();
-            send_tcp_line("OVER\n");
+            if !send_control(CMD_STEP, STEP_OVER) do return cast(i32) abi.AbiError.NotReady;
             g_dbg.status        = .Running;
             g_dbg.dirty         = true;
             g_dbg.markers_dirty = true;
         }
         case .StepInto {
-            if !g_dbg.tcp_connected do return cast(i32) abi.AbiError.NotReady;
-            sync_breakpoints_to_child();
-            send_tcp_line("INTO\n");
+            if !send_control(CMD_STEP, STEP_INTO) do return cast(i32) abi.AbiError.NotReady;
             g_dbg.status        = .Running;
             g_dbg.dirty         = true;
             g_dbg.markers_dirty = true;
         }
         case .StepOut {
-            if !g_dbg.tcp_connected do return cast(i32) abi.AbiError.NotReady;
-            sync_breakpoints_to_child();
-            send_tcp_line("OUT\n");
+            if !send_control(CMD_STEP, STEP_OUT) do return cast(i32) abi.AbiError.NotReady;
             g_dbg.status        = .Running;
             g_dbg.dirty         = true;
             g_dbg.markers_dirty = true;
         }
         case .Pause {
-            if !g_dbg.tcp_connected do return cast(i32) abi.AbiError.NotReady;
-            send_tcp_line("PAUSE\n");
+            if !send_control(CMD_PAUSE, 0) do return cast(i32) abi.AbiError.NotReady;
         }
         case .StepInstruction {
-            // Load/advance WAT disassembly view for the currently paused function
-            refresh_wat_cache_if_needed();
-            if g_dbg.wat_line_count > 0 {
-                if g_dbg.current_wat_line + 1 < g_dbg.wat_line_count {
-                    g_dbg.current_wat_line += 1;
-                } else {
-                    g_dbg.current_wat_line = 0;
-                }
+            // The disassembly tab uses this to load OVM text. Once it is loaded,
+            // further calls walk the listing. The VM stays paused.
+            if g_dbg.status != .Paused || !g_dbg.connected {
+                return cast(i32) abi.AbiError.NotReady;
+            }
+            if g_dbg.wat_line_count <= 0 {
+                fetch_disasm(g_dbg.current_ip);
+                g_dbg.dirty = true;
+            } elseif g_dbg.current_wat_line + 1 < g_dbg.wat_line_count {
+                g_dbg.current_wat_line += 1;
+                g_dbg.dirty = true;
+            } else {
+                g_dbg.current_wat_line = 0;
                 g_dbg.dirty = true;
             }
         }
@@ -1082,8 +1431,6 @@ dbg_command :: (cmd: abi.DebugCommand, buf_version: u32) -> i32 {
 
     return 0;
 }
-
-/// Synchronously polls until the live debugger pauses or exits (used in automated tests).
 dbg_wait_for_stop :: (max_iters: i32 = 8000) -> abi.DebugStatus {
     for _ in 0 .. max_iters {
         dbg_poll();

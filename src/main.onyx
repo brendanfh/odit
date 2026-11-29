@@ -13,7 +13,6 @@
 #load "./services/workspace.onyx"
 #load "./services/compiler_wat.onyx"
 #load "./services/debugger.onyx"
-#load "./services/debugger_instr.onyx"
 #load "./services/debugger_eval.onyx"
 #load "./services/docs_index.onyx"
 #load "./wm/layout.onyx"
@@ -804,7 +803,7 @@ run_headless_selftest :: () {
     }
     println("[odit] PASS: Advent of Code WASM plugin spawned, persisted state & rendered with 0 traps!");
 
-    // 6) Live Debugger plugin: spawn, run real instrumented program, hit BP with live locals/stack, and render with 0 traps
+    // 6) Live Debugger plugin: spawn, run under `onyx run --debug`, hit BP with live locals/stack, and render with 0 traps
     wid_dbg := spawn_plugin_from_wasm("build/plugins/debugger.wasm");
     if wid_dbg == 0 {
         println("[odit] FAIL: could not spawn build/plugins/debugger.wasm");

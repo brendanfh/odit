@@ -1,7 +1,7 @@
 // =============================================================================
 // ODIT Plugin: Real Live Onyx Debugger (`build/plugins/debugger.wasm`)
 // =============================================================================
-// Full IDE debugger panel backed by real shadow-instrumented Onyx execution:
+// Full IDE debugger panel backed by `onyx run --debug` and the OVM debug socket:
 //   - Toolbar: Debug/Continue (F5), Pause, Step Over (F10), Step Into (F11),
 //     Step Out (Shift+F11), Stop (Shift+F5), status & live location pills
 //   - Editable `Cmd:` bar supporting full `onyx run --param ... file.onyx -- args`
@@ -12,7 +12,7 @@
 //       * Stack   — real call stack frames (click to jump)
 //       * BPs     — all workspace breakpoints (click to jump or remove)
 //       * Out     — live captured stdout / stderr console
-//       * WAT     — on-demand WebAssembly Text disassembly of active function
+//       * Disasm  — OVM disassembly of the paused instruction pointer
 
 #load "../../abi/abi.onyx"
 #load "../../sdk/plugin_sdk.onyx"
@@ -557,7 +557,7 @@ render :: (self: &DebuggerPlugin, window_id: u32, ctx: &abi.FrameContext) {
     stk_lbl := tprintf("Stack({})",  self.frames.count);
     bp_lbl  := tprintf("BPs({})",    self.all_bps.count);
 
-    tabs := str.[ loc_lbl, stk_lbl, bp_lbl, "Out", "WAT" ];
+    tabs := str.[ loc_lbl, stk_lbl, bp_lbl, "Out", "Disasm" ];
     for ti in 0 .. 5 {
         tw := sdk.measure_text(tabs[ti], 10.5f) + 12.0f;
         if tx + tw > right_x + right_w - 2.0f do tw = (right_x + right_w - 2.0f) - tx;
@@ -687,9 +687,9 @@ render :: (self: &DebuggerPlugin, window_id: u32, ctx: &abi.FrameContext) {
 
         case .Wat {
             if self.wat_lines.count == 0 {
-                sdk.draw_text_wrapped(right_x + 10.0f, ry + 8.0f, right_w - 20.0f, "Disassemble the active paused function to inspect its WebAssembly Text (.wat).", 12.0f, c_muted);
+                sdk.draw_text_wrapped(right_x + 10.0f, ry + 8.0f, right_w - 20.0f, "OVM disassembly of the paused instruction pointer.", 12.0f, c_muted);
                 if is_paused {
-                    sdk.on_click(40, right_x + 10.0f, ry + 54.0f, 120.0f, 26.0f, "Load WAT", .Primary) {
+                    sdk.on_click(40, right_x + 10.0f, ry + 54.0f, 140.0f, 26.0f, "Disassemble", .Primary) {
                         sdk.debug_command(.StepInstruction);
                     };
                 }
