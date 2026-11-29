@@ -1,0 +1,186 @@
+package odit.editor
+
+// =============================================================================
+// Onyx Editor ("odit") — Jump History (Go Back / Go Forward)
+// =============================================================================
+// A stack of file/caret locations, like VS Code, IntelliJ, and Sublime.
+//
+// Explicit jumps (go to definition, go to symbol, open file, next diagnostic,
+// plugin "open at line", and pointer clicks that move 10 or more lines) push
+// the place you left and the place you landed. Go Back walks toward older
+// locations. Go Forward walks back toward newer ones. A new jump drops every
+// location that was ahead of the one you were on.
+//
+// Line-by-line caret movement is not its own entry. Before Back or Forward
+// steps, the current entry is updated to the caret, so Forward returns to
+// where you actually were after you scrolled away from a landing spot.
+
+use core { Array }
+
+// Same-file pointer moves shorter than this stay off the stack. Matches the
+// usual editor threshold (VS Code's text-editor selection threshold).
+NAV_MERGE_LINES :: 10;
+
+NAV_HISTORY_CAP :: 64;
+
+NavLocation :: struct {
+    path: str;
+    line: i32; // 0-based
+    col:  i32; // 0-based
+}
+
+// Caret captured when a jump is requested, before the destination is known
+// (go to definition is async; find preview moves the caret before commit).
+NavMark :: struct {
+    valid: bool;
+    path:  str;
+    line:  i32;
+    col:   i32;
+}
+
+NavHistory :: struct {
+    locs:      [..] NavLocation;
+    index:     i32; // -1 when empty; otherwise the location Back/Forward last stepped to
+    inited:    bool;
+    def_mark:  NavMark;
+    find_mark: NavMark;
+}
+
+nav_init :: (h: &NavHistory) {
+    if h.inited do return;
+    h.locs = make([..] NavLocation);
+    h.index = -1;
+    h.def_mark = .{};
+    h.find_mark = .{};
+    h.inited = true;
+}
+
+nav_set_mark :: (m: &NavMark, path: str, line, col: i32) {
+    if m.valid && m.path.count > 0 do str.free(m.path);
+    m.valid = true;
+    m.path = str.copy(path);
+    m.line = line;
+    m.col = col;
+}
+
+// Hands ownership of `path` to the caller and clears the mark.
+nav_take_mark :: (m: &NavMark) -> NavMark {
+    out: NavMark;
+    out.valid = m.valid;
+    out.path = m.path;
+    out.line = m.line;
+    out.col = m.col;
+    m.valid = false;
+    m.path = "";
+    m.line = 0;
+    m.col = 0;
+    return out;
+}
+
+#local
+nav_line_delta :: (a, b: i32) -> i32 {
+    d := a - b;
+    if d < 0 do return -d;
+    return d;
+}
+
+#local
+nav_same_spot :: (path: str, line, col: i32, loc: &NavLocation) -> bool {
+    return line == loc.line && col == loc.col && str.equal(path, loc.path);
+}
+
+#local
+nav_drop_last :: (h: &NavHistory) {
+    if h.locs.count == 0 do return;
+    loc := h.locs[h.locs.count - 1];
+    if loc.path.count > 0 do str.free(loc.path);
+    Array.pop(&h.locs);
+}
+
+#local
+nav_truncate_forward :: (h: &NavHistory) {
+    while h.locs.count > h.index + 1 {
+        nav_drop_last(h);
+    }
+}
+
+#local
+nav_push :: (h: &NavHistory, path: str, line, col: i32) {
+    nav_truncate_forward(h);
+    h.locs << .{ str.copy(path), line, col };
+    h.index = h.locs.count - 1;
+    while h.locs.count > NAV_HISTORY_CAP {
+        oldest := h.locs[0];
+        if oldest.path.count > 0 do str.free(oldest.path);
+        Array.remove_at(&h.locs, 0);
+        h.index -= 1;
+    }
+    if h.index < 0 do h.index = 0;
+}
+
+// Fold the live caret into the current entry so Back/Forward leave and
+// return to the caret's real position. A different file is pushed, which
+// also drops the forward list — the caret has navigated somewhere else.
+#local
+nav_absorb :: (h: &NavHistory, path: str, line, col: i32) {
+    if h.index < 0 || h.index >= h.locs.count do return;
+    cur := &h.locs[h.index];
+    if str.equal(cur.path, path) {
+        cur.line = line;
+        cur.col = col;
+        return;
+    }
+    nav_push(h, path, line, col);
+}
+
+// Record an explicit jump from `from_*` to `to_*`. Both ends are kept, even
+// when they are only a line apart. Returns false when the caret did not move.
+nav_record_jump :: (h: &NavHistory, from_path: str, from_line, from_col: i32, to_path: str, to_line, to_col: i32) -> bool {
+    nav_init(h);
+    if str.equal(from_path, to_path) && from_line == to_line && from_col == to_col do return false;
+
+    if h.index < 0 || h.index >= h.locs.count {
+        nav_push(h, from_path, from_line, from_col);
+    } else {
+        nav_truncate_forward(h);
+        if !nav_same_spot(from_path, from_line, from_col, &h.locs[h.index]) {
+            cur := &h.locs[h.index];
+            if str.equal(from_path, cur.path) && nav_line_delta(from_line, cur.line) < NAV_MERGE_LINES {
+                cur.line = from_line;
+                cur.col = from_col;
+            } else {
+                nav_push(h, from_path, from_line, from_col);
+            }
+        }
+    }
+
+    if h.index < 0 || !nav_same_spot(to_path, to_line, to_col, &h.locs[h.index]) {
+        nav_push(h, to_path, to_line, to_col);
+    }
+    return true;
+}
+
+// Pointer clicks that stay within NAV_MERGE_LINES are ordinary caret placement.
+nav_remember_pointer_jump :: (h: &NavHistory, path: str, from_line, from_col, to_line, to_col: i32) {
+    if nav_line_delta(from_line, to_line) < NAV_MERGE_LINES do return;
+    nav_record_jump(h, path, from_line, from_col, path, to_line, to_col);
+}
+
+// Step to an older location. `path`/`line`/`col` are the live caret, 0-based.
+// On success, `h.locs[h.index]` is the location to restore.
+nav_back :: (h: &NavHistory, path: str, line, col: i32) -> bool {
+    nav_init(h);
+    nav_absorb(h, path, line, col);
+    if h.index <= 0 do return false;
+    h.index -= 1;
+    return true;
+}
+
+// Step to a newer location. See `nav_back`.
+nav_forward :: (h: &NavHistory, path: str, line, col: i32) -> bool {
+    nav_init(h);
+    nav_absorb(h, path, line, col);
+    if h.index + 1 >= h.locs.count do return false;
+    h.index += 1;
+    return true;
+}

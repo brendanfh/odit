@@ -27,6 +27,7 @@
 #load "./editor/motions.onyx"
 #load "./editor/lexer.onyx"
 #load "./editor/gif_cache.onyx"
+#load "./editor/nav_history.onyx"
 #load "./editor/view.onyx"
 #load "./plugin/loader.onyx"
 #load "./plugin/host_abi.onyx"
@@ -232,6 +233,8 @@ register_builtin_commands :: () {
     ui.palette_register(&g_app.palette, "editor.toggle_modal",  "Editor: Toggle Modal Mode (Normal/Vim)",    "",         0);
     ui.palette_register(&g_app.palette, "editor.undo",          "Editor: Undo",                              "Ctrl+Z",   0);
     ui.palette_register(&g_app.palette, "editor.redo",          "Editor: Redo",                              "Ctrl+Y",   0);
+    ui.palette_register(&g_app.palette, "editor.back",          "Editor: Go Back",                           "Alt+Left", 0);
+    ui.palette_register(&g_app.palette, "editor.forward",       "Editor: Go Forward",                        "Alt+Right", 0);
     ui.palette_register(&g_app.palette, "lsp.definition",       "LSP: Go to Definition",                  "F12 / gd", 0);
     ui.palette_register(&g_app.palette, "lsp.hover",            "LSP: Show Hover Info",                   "K",        0);
     ui.palette_register(&g_app.palette, "lsp.completion",       "LSP: Trigger Completion",                "Ctrl+Spc", 0);
@@ -306,8 +309,7 @@ execute_command :: (cmd: &ui.CommandEntry) {
         wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Theme: {}", t));
     } elseif str.equal(cmd.id, "settings.edit_json") {
         if !os.file_exists(settings.g_settings_path) do settings.settings_save();
-        if editor.buffer_load_file(&g_app.ed.buf, settings.g_settings_path) {
-            g_app.window_mgr.focused_window_id = 0;
+        if load_file_remembering(settings.g_settings_path) {
             wm.wm_notify(&g_app.window_mgr, 1, "Opened odit.json (save with Ctrl+S to apply)");
         }
     } elseif str.equal(cmd.id, "settings.reload") {
@@ -359,12 +361,16 @@ execute_command :: (cmd: &ui.CommandEntry) {
         editor.buffer_undo(&g_app.ed.buf);
     } elseif str.equal(cmd.id, "editor.redo") {
         editor.buffer_redo(&g_app.ed.buf);
+    } elseif str.equal(cmd.id, "editor.back") {
+        navigate_history(false);
+    } elseif str.equal(cmd.id, "editor.forward") {
+        navigate_history(true);
     } elseif str.equal(cmd.id, "editor.find") {
-        ui.find_open(&g_app.find_overlay, .Text);
+        begin_find(.Text);
     } elseif str.equal(cmd.id, "editor.find_symbol") {
-        ui.find_open(&g_app.find_overlay, .Symbols);
+        begin_find(.Symbols);
     } elseif str.equal(cmd.id, "lsp.definition") {
-        lsp.lsp_request_definition(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        request_definition();
     } elseif str.equal(cmd.id, "lsp.hover") {
         lsp.lsp_request_hover(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
     } elseif str.equal(cmd.id, "lsp.completion") {
@@ -477,15 +483,10 @@ jump_next_diagnostic :: () {
             break;
         }
     }
-    if !str.equal(chosen.path, g_app.ed.buf.path) {
-        if editor.buffer_load_file(&g_app.ed.buf, chosen.path) {
-            txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
-            lsp.lsp_did_open(&g_app.lsp_client, chosen.path, txt);
-            broadcast_event(.ActiveFileChanged, .ActiveFileChanged, chosen.path);
-        }
+    if !open_file_remembering(chosen.path, cast(i32) chosen.line, cast(i32) chosen.column) {
+        wm.wm_notify(&g_app.window_mgr, 3, core.tprintf("Couldn't open {}", chosen.path));
+        return;
     }
-    editor.buffer_set_cursor_1based(&g_app.ed.buf, cast(i32) chosen.line, cast(i32) chosen.column);
-    editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
     wm.wm_notify(&g_app.window_mgr, 3 if chosen.severity == 1 else 2, chosen.message);
 }
 
@@ -497,9 +498,106 @@ open_file_in_editor :: (path: str, line: i32 = 1, col: i32 = 1) -> bool {
         broadcast_event(.ActiveFileChanged, .ActiveFileChanged, path);
     }
     editor.buffer_set_cursor_1based(&g_app.ed.buf, line, col);
+    editor.buffer_clear_selection(&g_app.ed.buf);
     editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
+    editor.editor_ensure_cursor_visible_x(&g_app.ed, g_app.window_mgr.editor_content.w);
+    g_app.ed.blink_timer = 0.0;
     g_app.window_mgr.focused_window_id = 0;
     return true;
+}
+
+// Open `path` and push the caret we left onto the jump stack.
+open_file_remembering :: (path: str, line: i32, col: i32) -> bool {
+    from_path := str.copy(g_app.ed.buf.path);
+    from_line := g_app.ed.buf.cursor_line;
+    from_col  := g_app.ed.buf.cursor_col;
+    ok := open_file_in_editor(path, line, col);
+    if ok {
+        editor.nav_record_jump(&g_app.ed.nav, from_path, from_line, from_col,
+            g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    }
+    if from_path.count > 0 do str.free(from_path);
+    return ok;
+}
+
+// Load a file without notifying the language server (settings JSON).
+load_file_remembering :: (path: str) -> bool {
+    from_path := str.copy(g_app.ed.buf.path);
+    from_line := g_app.ed.buf.cursor_line;
+    from_col  := g_app.ed.buf.cursor_col;
+    ok := editor.buffer_load_file(&g_app.ed.buf, path);
+    if ok {
+        editor.nav_record_jump(&g_app.ed.nav, from_path, from_line, from_col,
+            g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        g_app.window_mgr.focused_window_id = 0;
+        g_app.ed.blink_timer = 0.0;
+    }
+    if from_path.count > 0 do str.free(from_path);
+    return ok;
+}
+
+// `mark.path` is freed. A mark that was never set is ignored.
+commit_marked_jump :: (mark: editor.NavMark) {
+    if !mark.valid do return;
+    editor.nav_record_jump(&g_app.ed.nav, mark.path, mark.line, mark.col,
+        g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    if mark.path.count > 0 do str.free(mark.path);
+}
+
+request_definition :: () {
+    if g_app.lsp_client.state == .Ready && g_app.ed.buf.path.count > 0 {
+        editor.nav_set_mark(&g_app.ed.nav.def_mark, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    }
+    lsp.lsp_request_definition(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+}
+
+begin_find :: (mode: ui.FindMode) {
+    fresh := !g_app.find_overlay.open;
+    ui.find_open(&g_app.find_overlay, mode);
+    if fresh {
+        editor.nav_set_mark(&g_app.ed.nav.find_mark, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    }
+}
+
+// Closing search commits one jump from where the caret was when search opened.
+close_find :: () {
+    if !g_app.find_overlay.open do return;
+    ui.find_close(&g_app.find_overlay);
+    commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
+}
+
+// `forward` false walks to an older location. The stack entry is restored
+// into the editor; Back/Forward themselves are not recorded again.
+navigate_history :: (forward: bool) {
+    ed := &g_app.ed;
+    prior := ed.nav.index;
+    ok := false;
+    if forward {
+        ok = editor.nav_forward(&ed.nav, ed.buf.path, ed.buf.cursor_line, ed.buf.cursor_col);
+    } else {
+        ok = editor.nav_back(&ed.nav, ed.buf.path, ed.buf.cursor_line, ed.buf.cursor_col);
+    }
+    if !ok {
+        msg := "No later location";
+        if !forward do msg = "No earlier location";
+        wm.wm_notify(&g_app.window_mgr, 1, msg);
+        return;
+    }
+
+    loc := &ed.nav.locs[ed.nav.index];
+    path := str.copy(loc.path);
+    line := loc.line;
+    col  := loc.col;
+    opened := open_file_in_editor(path, line + 1, col + 1);
+    if path.count > 0 do str.free(path);
+    if !opened {
+        ed.nav.index = prior;
+        wm.wm_notify(&g_app.window_mgr, 3, "Couldn't open that location");
+        return;
+    }
+    verb := "Forward";
+    if !forward do verb = "Back";
+    wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} to {}:{}", verb, ed.buf.path, ed.buf.cursor_line + 1));
 }
 
 run_headless_selftest :: () {
@@ -1069,6 +1167,8 @@ main :: (args: [] cstr) {
         screen_w := cast(f32) raylib.GetScreenWidth();
         screen_h := cast(f32) raylib.GetScreenHeight();
         ctrl := raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL);
+        alt  := raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT);
+        nav_blocked := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
 
         // Non-blocking Onyx LSP poll every frame
         if lsp.lsp_poll(&g_app.lsp_client, dt) {
@@ -1092,38 +1192,49 @@ main :: (args: [] cstr) {
         if g_app.lsp_client.pending_jump {
             loc := g_app.lsp_client.pending_jump->unwrap();
             g_app.lsp_client.pending_jump = .None;
+            mark := editor.nav_take_mark(&g_app.ed.nav.def_mark);
+            if !mark.valid {
+                mark.valid = true;
+                mark.path = str.copy(g_app.ed.buf.path);
+                mark.line = g_app.ed.buf.cursor_line;
+                mark.col  = g_app.ed.buf.cursor_col;
+            }
             if open_file_in_editor(loc.path, cast(i32) loc.line, cast(i32) loc.column) {
+                commit_marked_jump(mark);
                 wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Jumped to {}:{}", loc.path, loc.line));
+            } elseif mark.path.count > 0 {
+                str.free(mark.path);
             }
         }
 
-        // Global shortcuts: Ctrl+P Palette, Ctrl+O Fuzzy File Finder, Ctrl+, Settings, F8 Next Diag, Ctrl+=/+/- /0 Zoom, Ctrl+Tab focus
+        // Global shortcuts: Ctrl+P Palette, Ctrl+O Fuzzy File Finder, Ctrl+, Settings, F8 Next Diag,
+        // Ctrl+=/+/- /0 Zoom, Ctrl+Tab focus, Alt+Left/Right jump history
         if ctrl && raylib.IsKeyPressed(.P) {
             g_app.settings_view.open = false;
             ui.finder_close(&g_app.file_finder);
-            ui.find_close(&g_app.find_overlay);
+            close_find();
             if g_app.palette.open do ui.palette_close(&g_app.palette);
             else do ui.palette_open(&g_app.palette);
         } elseif ctrl && raylib.IsKeyPressed(.O) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
-            ui.find_close(&g_app.find_overlay);
+            close_find();
             if g_app.file_finder.open do ui.finder_close(&g_app.file_finder);
             else do ui.finder_open(&g_app.file_finder, g_app.workspace_root);
         } elseif ctrl && raylib.IsKeyPressed(.F) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
             ui.finder_close(&g_app.file_finder);
-            ui.find_open(&g_app.find_overlay, .Text);
+            begin_find(.Text);
         } elseif ctrl && raylib.IsKeyPressed(.T) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
             ui.finder_close(&g_app.file_finder);
-            ui.find_open(&g_app.find_overlay, .Symbols);
+            begin_find(.Symbols);
         } elseif ctrl && raylib.IsKeyPressed(.COMMA) {
             ui.palette_close(&g_app.palette);
             ui.finder_close(&g_app.file_finder);
-            ui.find_close(&g_app.find_overlay);
+            close_find();
             g_app.settings_view.open = !g_app.settings_view.open;
         } elseif raylib.IsKeyPressed(.F8) {
             jump_next_diagnostic();
@@ -1165,6 +1276,14 @@ main :: (args: [] cstr) {
             wm.wm_notify(&g_app.window_mgr, 1, "Font size reset to 18px");
         } elseif !g_app.palette.open && !g_app.file_finder.open && !g_app.settings_view.open && ctrl && raylib.IsKeyPressed(.TAB) {
             wm.wm_cycle_focus(&g_app.window_mgr);
+        } elseif !nav_blocked && alt && !ctrl && (raylib.IsKeyPressed(.LEFT) || raylib.IsKeyPressedRepeat(.LEFT)) {
+            navigate_history(false);
+        } elseif !nav_blocked && alt && !ctrl && (raylib.IsKeyPressed(.RIGHT) || raylib.IsKeyPressedRepeat(.RIGHT)) {
+            navigate_history(true);
+        } elseif !nav_blocked && (raylib.IsMouseButtonPressed(.BACK) || raylib.IsMouseButtonPressed(.SIDE)) {
+            navigate_history(false);
+        } elseif !nav_blocked && (raylib.IsMouseButtonPressed(.FORWARD) || raylib.IsMouseButtonPressed(.EXTRA)) {
+            navigate_history(true);
         }
 
         overlay_open := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
@@ -1193,7 +1312,7 @@ main :: (args: [] cstr) {
             lsp.lsp_request_hover(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
         }
         if ed_ev.req_definition {
-            lsp.lsp_request_definition(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+            request_definition();
         }
         if ed_ev.req_completion {
             lsp.lsp_request_completion(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
@@ -1321,15 +1440,22 @@ main :: (args: [] cstr) {
 
         // Draw Fuzzy File Finder overlay (if open)
         if chosen_file := ui.finder_update_and_draw(&g_app.file_finder, screen_w, screen_h); chosen_file.count > 0 {
-            if open_file_in_editor(chosen_file, 1, 1) {
+            if open_file_remembering(chosen_file, 1, 1) {
                 wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Opened {}", chosen_file));
             }
         }
 
-        // Draw Editor Find & LSP Symbol Search overlay (`Ctrl+F` / `Ctrl+T`)
+        // Draw Editor Find & LSP Symbol Search overlay (`Ctrl+F` / `Ctrl+T`).
+        // Preview moves the caret while the overlay is open; closing it records
+        // one jump back to where search started.
+        find_was_open := g_app.find_overlay.open;
         f_res := ui.find_update_and_draw(&g_app.find_overlay, &g_app.ed.buf, &g_app.lsp_client, screen_w, screen_h);
+        find_closed := find_was_open && !g_app.find_overlay.open;
         if f_res.jumped {
             editor.buffer_set_cursor_1based(&g_app.ed.buf, f_res.line_1, f_res.col_1);
+            if find_closed {
+                commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
+            }
             if f_res.sel_len > 0 {
                 editor.buffer_start_selection(&g_app.ed.buf);
                 g_app.ed.buf.cursor_col += f_res.sel_len;
@@ -1337,6 +1463,9 @@ main :: (args: [] cstr) {
             }
             editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
             editor.editor_ensure_cursor_visible_x(&g_app.ed, g_app.window_mgr.editor_content.w);
+        }
+        if find_closed && !f_res.jumped {
+            commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
         }
 
         // Broadcast ActiveFileChanged if a WASM plugin opened a file via `editor_open_file`
@@ -1375,8 +1504,7 @@ main :: (args: [] cstr) {
             if s_act == .Reset do wm.wm_notify(&g_app.window_mgr, 1, "Settings reset to defaults");
         } elseif s_act == .OpenJsonFile {
             if !os.file_exists(settings.g_settings_path) do settings.settings_save();
-            if editor.buffer_load_file(&g_app.ed.buf, settings.g_settings_path) {
-                g_app.window_mgr.focused_window_id = 0;
+            if load_file_remembering(settings.g_settings_path) {
                 wm.wm_notify(&g_app.window_mgr, 1, "Opened odit.json (save with Ctrl+S to apply)");
             }
         }

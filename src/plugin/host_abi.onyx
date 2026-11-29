@@ -593,11 +593,16 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
                 allow_core = true;
             }
             if allow_core || sanitize_rel_path(rel) {
+                from_path := str.copy(g_host_ctx.ed.buf.path);
+                from_line := g_host_ctx.ed.buf.cursor_line;
+                from_col  := g_host_ctx.ed.buf.cursor_col;
                 if editor.buffer_load_file(&g_host_ctx.ed.buf, rel) {
                     if line > 0 {
                         editor.buffer_set_cursor_1based(&g_host_ctx.ed.buf, line, col if col > 0 else 1);
                         editor.editor_ensure_cursor_visible(g_host_ctx.ed, g_host_ctx.window_mgr.editor_content.h);
                     }
+                    editor.nav_record_jump(&g_host_ctx.ed.nav, from_path, from_line, from_col,
+                        g_host_ctx.ed.buf.path, g_host_ctx.ed.buf.cursor_line, g_host_ctx.ed.buf.cursor_col);
                     if g_host_ctx.lsp_client != null && !allow_core {
                         txt := editor.buffer_to_string(&g_host_ctx.ed.buf, context.temp_allocator);
                         lsp.lsp_did_open(g_host_ctx.lsp_client, rel, txt);
@@ -608,13 +613,20 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
                 } else {
                     ret_i32(cast(i32) abi.AbiError.NotFound);
                 }
+                if from_path.count > 0 do str.free(from_path);
             } else {
                 ret_i32(cast(i32) abi.AbiError.PermissionDenied);
             }
         }
 
         case 59 { // editor_set_cursor(line, col)
+            from_path := str.copy(g_host_ctx.ed.buf.path);
+            from_line := g_host_ctx.ed.buf.cursor_line;
+            from_col  := g_host_ctx.ed.buf.cursor_col;
             editor.buffer_set_cursor_1based(&g_host_ctx.ed.buf, arg_i32(0), arg_i32(1));
+            editor.nav_record_jump(&g_host_ctx.ed.nav, from_path, from_line, from_col,
+                g_host_ctx.ed.buf.path, g_host_ctx.ed.buf.cursor_line, g_host_ctx.ed.buf.cursor_col);
+            if from_path.count > 0 do str.free(from_path);
         }
 
         case 60 { // editor_set_gutter_marker(path_ptr, path_len, line, kind, rgba)
