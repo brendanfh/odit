@@ -8,7 +8,7 @@
 
 - **Sandboxed WASM Plugin Architecture:** Every panel (`File Explorer`, `Build & Run`, `Plugin Dev`, `WASM Inspector`, `Docs & Symbols`, `Live Debugger`, and any custom plugin in `.odit/plugins/`, `~/.config/odit/plugins/`, or `plugins/`) compiles to standalone WebAssembly (`onyx build -r js --wasm-mvp` or Rust `wasm32-unknown-unknown`) with zero OS/WASI imports and communicates exclusively through a versioned Host ABI ([`abi/abi.onyx`](abi/abi.onyx)). Author external plugins in **Onyx** (`onyx new odit-plugin`, [`odit_onyx_sdk`](https://github.com/pigeonowo/odit_onyx_sdk)) or **Rust** ([`odit_rust_sdk`](https://github.com/pigeonowo/odit_rust_sdk)).
 - **Draggable, Dockable & Floating Window Manager:** Drag any plugin title bar to **swap** panes, snap into **Left**, **Right**, or **Bottom** dock zones with live drop previews, or pop out into z-ordered, corner-resizable **floating windows**. Layout persists automatically in `odit-layout.json`.
-- **Core Onyx Code Editor:** Custom line buffer with multi-step undo, per-line Onyx syntax highlighting, selection & copy/cut/paste, modal Normal/Insert editing (toggleable), pixel-accurate cursor & click alignment, gutter markers, horizontal scrolling (`Shift+Wheel` + auto-scroll), Find & Symbol Search (`Ctrl+F` / `Ctrl+T`), and inline animated Tenor/GIF comments (`// [TENOR](...)` / `// [GIF](...)`).
+- **Core Onyx Code Editor:** Custom line buffer with cursor-preserving multi-step undo & redo, per-line Onyx syntax highlighting, selectable **Normal**, **Vim**, and **Helix** editing motions (configurable in `Ctrl+,` Settings, `odit.json`, or `Ctrl+P`), selection & copy/cut/paste, double/triple-click selection, pixel-accurate cursor & click alignment, gutter markers, horizontal scrolling (`Shift+Wheel` + auto-scroll), Find & Symbol Search (`Ctrl+F` / `Ctrl+T`), and inline animated Tenor/GIF comments (`// [TENOR](...)` / `// [GIF](...)`).
 - **Onyx LSP Integration:** Non-blocking JSON-RPC client for `onyx lsp` (with async write queue so startup never stalls) powering live diagnostic underlines, inline error messages, gutter dots, multi-line wrapped hover tooltips (`K`), go-to-definition (`F12` / `gd`), autocomplete (`Ctrl+Space`), `Ctrl+T` symbol search, and symbol feeds to WASM plugins.
 - **Built-In Core Mini-Apps (`.wasm` Plugins):**
   - **File Explorer** — Full workspace directory tree with live filter, single-click folder expand/collapse, and instant file opening.
@@ -28,7 +28,7 @@
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Core Host & Editor** | Native Onyx + Raylib host, draggable/dockable/floating window manager, `Ctrl+P` Command Palette, `Ctrl+O` Fuzzy File Finder, Settings (`Ctrl+,`) with plugin-registered settings, Onyx code editor with selection & copy/cut/paste, Wasmer `.wasm` plugin loader, Host ABI v1.0, declarative `@sdk.Plugin` SDK (UI, textures, audio, settings) |
+| **Core Host & Editor** | Native Onyx + Raylib host, draggable/dockable/floating window manager, `Ctrl+P` Command Palette, `Ctrl+O` Fuzzy File Finder, Settings (`Ctrl+,`) with plugin-registered settings, Onyx code editor with **Normal / Vim / Helix** motions, undo/redo, selection & copy/cut/paste, Wasmer `.wasm` plugin loader, Host ABI v1.0, declarative `@sdk.Plugin` SDK (UI, textures, audio, settings) |
 | **Onyx LSP** | Non-blocking JSON-RPC client (`onyx lsp`): diagnostics, hover (`K`), go-to-definition (`F12`/`gd`), completion (`Ctrl+Space`), `ast_get_*` Host ABI |
 | **Core Plugins** | **File Explorer**, **Build & Run** (`odit-build.json`, flags drawer, extra `compiler_args`, clickable errors, interactive `stdin`), **WASM Inspector** (`.wat`), **Onyx Docs & Core Browser** |
 | **Debugging & Domain Plugins** | **Live Side-by-Side Onyx/WASM Debugger** (`F5`/`F9`/`F10`/`F11`, custom run command, live value inspection), **HTTP Routes Viewer** (`http-server`), **Postgres-ORM Schema Viewer** (`postgres-orm`), **Advent of Code Runner** |
@@ -103,12 +103,38 @@ In installed mode:
 | `F5` / `Shift+F5` | **Debugger: Start / Continue** / **Stop** session |
 | `F10` / `F11` | **Debugger: Step Over (Onyx line)** / **Step WAT Instruction** |
 | `Ctrl+Tab` | Cycle focus between the Code Editor and plugin panes |
-| `Ctrl+S` / `Ctrl+Z` | Save active buffer (saving `odit.json` reloads live!) / Undo |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+A` | Copy / Cut / Paste (with mouse-drag or `Shift+Arrows` selection; also `yy` / `p` in Normal mode, and `Ctrl+V` in plugin inputs) / Select All |
-| `Esc` | Return to **NORMAL** mode (or close overlays / unfocus plugin input) |
-| **Normal mode** | `h/j/k/l` or Arrows move, `w`/`b` word jump, `0`/`$` line start/end, `g`/`G` top/bottom, `i`/`a`/`o`/`O` enter **INSERT**, `x` delete char, `dd` delete line, `u` undo |
+| `Ctrl+S` / `Ctrl+Z` / `Ctrl+Y` | Save active buffer (saving `odit.json` reloads live!) / Undo / Redo (`Ctrl+Shift+Z` also redoes) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+A` | Copy / Cut / Paste / Select All (note: in Helix Normal/Select mode, `Ctrl+C` toggles `// ` comments and `y` yanks) |
+| `Esc` | Return to modal **NORMAL** mode (or clear selection / close overlays / unfocus plugin input) |
+| **Mouse** | Click/drag to select, **double-click** to select word, **triple-click** to select line, gutter click to toggle breakpoint |
 | **Horizontal Scroll** | `Shift + MouseWheel` in the Editor or WASM Inspector (plus `<` / `>` pan buttons in WASM Inspector) |
 | **Window Management** | **Drag any plugin title bar** to swap panes, dock to **Left / Right / Bottom** edges, or release in the center to **Float**; drag splitters or floating bottom-right corner grips to resize; click header `[ ]`/`v` to toggle Float/Dock or `x` to close |
+
+### Editing Motions (`Normal` / `Vim` / `Helix`)
+
+ODIT supports three editing motion styles. Switch live anytime via:
+- **Settings Panel (`Ctrl+,`)** → **EDITOR BEHAVIOR** → **Editing Motions** (`Normal` | `Vim` | `Helix`)
+- **Command Palette (`Ctrl+P`)** → `Editor: Cycle Motion Mode` or `Editor: Set Motions -> Normal / Vim / Helix`
+- **`odit.json`** → `"motion_mode": "normal" | "vim" | "helix"`
+
+#### 1. Normal (Standard CUA)
+Always ready to type (no modal switching):
+- **Navigation:** Arrow keys, `Ctrl+Left` / `Ctrl+Right` (word jump across lines), smart `Home` (toggles first non-whitespace ↔ col 0), `End`, `Ctrl+Home` / `Ctrl+End` (start/end of file), `PageUp` / `PageDown` (hold `Shift` on any to extend selection).
+- **Editing:** `Ctrl+Backspace` / `Ctrl+Delete` (delete word backward/forward), `Tab` / `Shift+Tab` (indent/dedent lines), `Alt+Up` / `Alt+Down` (move line or selection up/down), `Ctrl+D` (duplicate line/selection), `Ctrl+Shift+K` (delete line/selection), `Ctrl+/` (toggle `// ` line comment), `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` (undo/redo).
+
+#### 2. Vim (Modal)
+Supports **Normal** (`VIM NOR`), **Insert** (`VIM INS`), **Visual** (`VIM VIS`), and **Visual-Line** (`VIM V-L`) modes with numeric count prefixes (e.g. `3j`, `2dd`, `5w`, `10G`):
+- **Motions:** `h/j/k/l`, `w/b/e` & `W/B/E` & `ge` (words/WORDs), `0`/`^`/`_`/`$` (line start/indent/end), `gg`/`G`/`<n>G` (document/line jump), `{`/`}` (paragraphs), `%` (matching `()`, `[]`, `{}`), `f/F/t/T<ch>` + `;`/`,` (find char on line), `Ctrl+D`/`Ctrl+U`/`Ctrl+F`/`Ctrl+B` (half/full page).
+- **Operators & Shorthands:** `d` (delete), `c` (change), `y` (yank), `>` (indent), `<` (dedent) — compose with any motion (`dw`, `c$`, `y%`, `3dj`) or double for linewise (`dd`, `cc`, `yy`, `>>`, `<<`), plus `D`, `C`, `Y`, `S`, `s`.
+- **Text Objects (with `d`/`c`/`y` or Visual):** `iw`/`aw`, `iW`/`aW`, `i(`/`)`/`b` / `a(`, `i{`/`}`/`B` / `a{`, `i[`/`]` / `a[`, `i"`/`a"`, `i'`/`a'`, `` i` ``/`` a` ``.
+- **Editing & Visual:** `i`/`a`/`I`/`A`/`o`/`O` (enter Insert), `v`/`V` (Visual / Visual-Line, `o` swaps ends), `x`/`X`, `r<ch>` (replace), `J` (join lines), `~` (toggle case), `p`/`P` (smart linewise/charwise paste), `u` (undo), `Ctrl+R` (redo), `gd` (LSP definition), `K` (LSP hover).
+
+#### 3. Helix (Selection-First Modal)
+Supports **Normal** (`HX NOR`), **Insert** (`HX INS`), and **Select / Extend** (`HX SEL`) modes with numeric counts:
+- **Selection-First Motions:** `h/j/k/l` move cursor; `w/b/e` & `W/B/E` and `f/F/t/T<ch>` select the traversed span; `x` selects the current line (repeat `x` to extend downward); `X` extends to line bounds; `%` selects the entire file; `;` collapses selection; `Alt+;` flips anchor & cursor; `v` toggles **Select** (extend) mode; `Ctrl+D`/`Ctrl+U`/`Ctrl+F`/`Ctrl+B` scroll pages.
+- **Goto Mode (`g`):** `gg` (top / `<n>gg` line), `ge` (end of file), `gh` (line start), `gl` (line end), `gs` (first non-whitespace), `gd` (LSP Go to Definition).
+- **Match Mode (`m`):** `mm` (jump to matching bracket), `mi<obj>` / `ma<obj>` (select inner/around text object: `w`, `W`, `(`, `{`, `[`, `"`, `'`, `` ` ``).
+- **Actions on Selection:** `d` (delete & yank), `Alt+d` (delete without yank), `c` (change), `y` (yank), `p`/`P` (paste after/before), `r<ch>` (replace), `>`/`<` (indent/dedent), `J` (join lines), `` ` ``/`Alt+`` ` ``/`~` (lower/upper/toggle case), `Ctrl+C` (toggle `// ` line comment), `i`/`a`/`I`/`A`/`o`/`O` (enter Insert), `u` (undo), `U` (redo), `K` (LSP hover).
 
 ---
 
@@ -138,10 +164,11 @@ odit/
 │   │   ├── find_overlay.onyx     # `Ctrl+F` text find & `Ctrl+T` LSP symbol search overlay
 │   │   └── settings_view.onyx    # `Ctrl+,` scrollable interactive settings modal (core + plugin settings)
 │   ├── editor/
-│   │   ├── buffer.onyx           # Line buffer, selection, clipboard, undo stack, gutter markers
+│   │   ├── buffer.onyx           # Line buffer, selection, undo/redo, word/bracket/text-object primitives
+│   │   ├── motions.onyx          # Unified Normal, Vim, and Helix motion & modal state machine
 │   │   ├── gif_cache.onyx        # Async Tenor/GIF fetcher & animated frame player for comments
 │   │   ├── lexer.onyx            # Per-line Onyx syntax highlighter
-│   │   └── view.onyx             # Editor viewport, horizontal/vertical scroll, modal & standard editing
+│   │   └── view.onyx             # Editor viewport, horizontal/vertical scroll, mouse & key dispatch
 │   └── plugin/
 │       ├── loader.onyx           # Foreign bindings to `odit_wasm_host.so` & guest memory helpers
 │       └── host_abi.onyx         # Exported `__odit_host_dispatch` handling all `odit_host` opcodes

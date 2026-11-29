@@ -1,0 +1,1553 @@
+package odit.editor
+
+// =============================================================================
+// Onyx Editor ("odit") — Unified Motion Engine (Normal / Vim / Helix)
+// =============================================================================
+// Pure, Raylib-free modal & motion state machine operating on TextBuffer.
+// Supports three user-selectable motion styles:
+//   - Normal: Standard CUA editing (always-insert, Ctrl+Arrows, Alt+Up/Down, etc.)
+//   - Vim:    Modal Normal/Insert/Visual/Visual-Line, counts, operators, text objects
+//   - Helix:  Selection-first Normal/Insert/Select, g-goto, m-match, text objects
+
+use core { package, Array }
+
+MotionStyle :: enum {
+    Normal;
+    Vim;
+    Helix;
+}
+
+EditMode :: enum {
+    Normal;
+    Insert;
+    Visual;     // Vim charwise visual
+    VisualLine; // Vim linewise visual
+    Select;     // Helix extend/select mode
+}
+
+PendingOp :: enum {
+    None;
+    Delete; // Vim `d`
+    Change; // Vim `c`
+    Yank;   // Vim `y`
+    Indent; // Vim `>`
+    Dedent; // Vim `<`
+}
+
+PendingPrefix :: enum {
+    None;
+    G;          // `g`
+    FindF;      // `f<ch>`
+    FindFBack;  // `F<ch>`
+    FindT;      // `t<ch>`
+    FindTBack;  // `T<ch>`
+    Replace;    // `r<ch>`
+    TextObjIn;  // `i<obj>`
+    TextObjOut; // `a<obj>`
+    HelixMatch; // `m`
+}
+
+MotionState :: struct {
+    style:           MotionStyle;
+    mode:            EditMode;
+    count:           i32;
+    pending_op:      PendingOp;
+    pending_prefix:  PendingPrefix;
+    last_find_ch:    u8;
+    last_find_fwd:   bool;
+    last_find_till:  bool;
+    register_text:   str;
+    register_lines:  bool;
+    helix_line_sel:  bool; // True when Helix `x` selected full line(s)
+}
+
+MotionAction :: struct {
+    consumed:        bool;
+    buffer_modified: bool;
+    scroll_cursor:   bool;
+    req_hover:       bool;
+    req_definition:  bool;
+    yank_to_clip:    bool;
+}
+
+motion_style_from_str :: (s: str) -> MotionStyle {
+    if str.equal(s, "normal") do return .Normal;
+    if str.equal(s, "helix")  do return .Helix;
+    return .Vim;
+}
+
+motion_init :: (m: &MotionState, style: MotionStyle = .Vim) {
+    m.style          = style;
+    m.mode           = .Insert if style == .Normal else .Normal;
+    m.count          = 0;
+    m.pending_op     = .None;
+    m.pending_prefix = .None;
+    m.last_find_ch   = 0;
+    m.last_find_fwd  = true;
+    m.last_find_till = false;
+    m.register_text  = "";
+    m.register_lines = false;
+    m.helix_line_sel = false;
+}
+
+motion_set_style :: (m: &MotionState, style: MotionStyle, b: &TextBuffer = null) {
+    if m.style == style do return;
+    m.style          = style;
+    m.count          = 0;
+    m.pending_op     = .None;
+    m.pending_prefix = .None;
+    m.helix_line_sel = false;
+    if style == .Normal {
+        m.mode = .Insert;
+    } else {
+        m.mode = .Normal;
+        if b != null {
+            buffer_clear_selection(b);
+            if style == .Vim do vim_clamp_normal_cursor(b);
+        }
+    }
+}
+
+motion_clear_pending :: (m: &MotionState) {
+    m.count          = 0;
+    m.pending_op     = .None;
+    m.pending_prefix = .None;
+}
+
+motion_is_insert :: (m: &MotionState) -> bool {
+    return m.style == .Normal || m.mode == .Insert;
+}
+
+motion_has_pending :: (m: &MotionState) -> bool {
+    return m.pending_op != .None || m.pending_prefix != .None || m.count > 0;
+}
+
+/// Human-readable status pill label (includes pending count/operator/prefix).
+motion_status_label :: (m: &MotionState, allocator := context.temp_allocator) -> str {
+    base := "NORMAL";
+    if m.style == .Vim {
+        base = switch m.mode {
+            case .Insert     => "VIM INS";
+            case .Visual     => "VIM VIS";
+            case .VisualLine => "VIM V-L";
+            case _           => "VIM NOR";
+        };
+    } elseif m.style == .Helix {
+        base = switch m.mode {
+            case .Insert => "HX INS";
+            case .Select => "HX SEL";
+            case _       => "HX NOR";
+        };
+    }
+
+    if m.style == .Normal || m.mode == .Insert || !motion_has_pending(m) {
+        return base;
+    }
+
+    out := make(dyn_str, 24, allocator);
+    Array.concat(&out, base);
+    out << ' ';
+    if m.count > 0 {
+        Array.concat(&out, core.tprintf("{}", m.count));
+    }
+    switch m.pending_op {
+        case .Delete do out << 'd';
+        case .Change do out << 'c';
+        case .Yank   do out << 'y';
+        case .Indent do out << '>';
+        case .Dedent do out << '<';
+        case _ {}
+    }
+    switch m.pending_prefix {
+        case .G          do out << 'g';
+        case .FindF      do out << 'f';
+        case .FindFBack  do out << 'F';
+        case .FindT      do out << 't';
+        case .FindTBack  do out << 'T';
+        case .Replace    do out << 'r';
+        case .TextObjIn  do out << 'i';
+        case .TextObjOut do out << 'a';
+        case .HelixMatch do out << 'm';
+        case _ {}
+    }
+    return out;
+}
+
+/// Returns normalized visual selection bounds [sl:sc, el:ec) for rendering & operations.
+motion_get_visual_bounds :: (m: &MotionState, b: &TextBuffer) -> (i32, i32, i32, i32, bool, bool) {
+    if b.lines.count == 0 do return 0, 0, 0, 0, false, false;
+    if m.style == .Vim && m.mode == .VisualLine {
+        l0 := b.sel_anchor_line;
+        l1 := b.cursor_line;
+        if l0 > l1 { t := l0; l0 = l1; l1 = t; }
+        if l0 < 0 do l0 = 0;
+        if l1 >= b.lines.count do l1 = b.lines.count - 1;
+        return l0, 0, l1, b.lines[l1].count, true, true;
+    }
+    if m.style == .Vim && m.mode == .Visual {
+        al := b.sel_anchor_line;
+        ac := b.sel_anchor_col;
+        cl := b.cursor_line;
+        cc := b.cursor_col;
+        if al < 0 do al = 0;
+        if al >= b.lines.count do al = b.lines.count - 1;
+        if cl < 0 do cl = 0;
+        if cl >= b.lines.count do cl = b.lines.count - 1;
+        sl := al; sc := ac; el := cl; ec := cc;
+        if al > cl || (al == cl && ac > cc) {
+            sl = cl; sc = cc; el = al; ec = ac;
+        }
+        if sc < 0 do sc = 0;
+        if sc > b.lines[sl].count do sc = b.lines[sl].count;
+        if ec < 0 do ec = 0;
+        if ec < b.lines[el].count do ec += 1; // Inclusive of char under cursor
+        return sl, sc, el, ec, false, true;
+    }
+    sl, sc, el, ec, act := buffer_get_selection_bounds(b);
+    return sl, sc, el, ec, false, act;
+}
+
+// -----------------------------------------------------------------------------
+// Internal Helpers
+// -----------------------------------------------------------------------------
+
+#local
+set_register :: (m: &MotionState, txt: str, linewise: bool) {
+    if m.register_text.data != null && m.register_text.count > 0 {
+        str.free(m.register_text);
+    }
+    m.register_text  = str.copy(txt);
+    m.register_lines = linewise;
+}
+
+#local
+effective_count :: (m: &MotionState) -> i32 {
+    return m.count if m.count > 0 else 1;
+}
+
+#local
+vim_clamp_normal_cursor :: (b: &TextBuffer) {
+    buffer_clamp_cursor(b);
+    ln_len := b.lines[b.cursor_line].count;
+    if ln_len > 0 && b.cursor_col >= ln_len {
+        b.cursor_col = ln_len - 1;
+    }
+}
+
+#local
+resolve_text_object :: (b: &TextBuffer, obj_ch: u8, around: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
+    switch obj_ch {
+        case 'w' do return buffer_find_word_object(b, around, false);
+        case 'W' do return buffer_find_word_object(b, around, true);
+        case '(', ')', 'b' do return buffer_find_delimited_object(b, '(', ')', around);
+        case '{', '}', 'B' do return buffer_find_delimited_object(b, '{', '}', around);
+        case '[', ']'      do return buffer_find_delimited_object(b, '[', ']', around);
+        case '<', '>'      do return buffer_find_delimited_object(b, '<', '>', around);
+        case '"'           do return buffer_find_delimited_object(b, '"', '"', around);
+        case '\''          do return buffer_find_delimited_object(b, '\'', '\'', around);
+        case '`'           do return buffer_find_delimited_object(b, '`', '`', around);
+        case _             do return 0, 0, 0, 0, false;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Escape & Special / Ctrl Key Handlers
+// -----------------------------------------------------------------------------
+
+motion_handle_escape :: (m: &MotionState, b: &TextBuffer) -> MotionAction {
+    res: MotionAction;
+    motion_clear_pending(m);
+    m.helix_line_sel = false;
+
+    if m.style == .Normal {
+        buffer_clear_selection(b);
+        res.consumed = true;
+        return res;
+    }
+    if m.mode == .Insert {
+        m.mode = .Normal;
+        if m.style == .Vim {
+            if b.cursor_col > 0 do b.cursor_col -= 1;
+            vim_clamp_normal_cursor(b);
+        }
+        buffer_clear_selection(b);
+        res.consumed = true;
+        return res;
+    }
+    if m.mode == .Visual || m.mode == .VisualLine || m.mode == .Select {
+        m.mode = .Normal;
+        buffer_clear_selection(b);
+        res.consumed = true;
+        return res;
+    }
+    buffer_clear_selection(b);
+    res.consumed = true;
+    return res;
+}
+
+/// Handle Ctrl+<key> shortcuts that are specific to Vim/Helix modal modes.
+/// `key_lower` is ASCII lowercase ('r', 'd', 'u', 'f', 'b', 'c').
+motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, key_lower: u8, page_lines: i32) -> MotionAction {
+    res: MotionAction;
+    if m.style == .Normal || m.mode == .Insert do return res;
+
+    half := page_lines / 2;
+    if half < 4 do half = 4;
+    full := page_lines;
+    if full < 8 do full = 8;
+
+    if m.style == .Vim {
+        switch key_lower {
+            case 'r' {
+                if buffer_redo(b) {
+                    vim_clamp_normal_cursor(b);
+                    res.buffer_modified = true;
+                    res.scroll_cursor   = true;
+                }
+                res.consumed = true;
+            }
+            case 'd' {
+                b.cursor_line += half;
+                vim_clamp_normal_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'u' {
+                b.cursor_line -= half;
+                vim_clamp_normal_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'f' {
+                b.cursor_line += full;
+                vim_clamp_normal_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'b' {
+                b.cursor_line -= full;
+                vim_clamp_normal_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case _ {}
+        }
+        return res;
+    }
+
+    if m.style == .Helix {
+        switch key_lower {
+            case 'c' {
+                // Helix signature comment toggle: Ctrl+C
+                sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+                if !act { sl = b.cursor_line; el = b.cursor_line; }
+                buffer_toggle_comment_lines(b, sl, el);
+                res.buffer_modified = true;
+                res.consumed = true;
+            }
+            case 'd' {
+                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
+                b.cursor_line += half;
+                buffer_clamp_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'u' {
+                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
+                b.cursor_line -= half;
+                buffer_clamp_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'f' {
+                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
+                b.cursor_line += full;
+                buffer_clamp_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case 'b' {
+                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
+                b.cursor_line -= full;
+                buffer_clamp_cursor(b);
+                res.scroll_cursor = true;
+                res.consumed = true;
+            }
+            case _ {}
+        }
+    }
+    return res;
+}
+
+/// Handle Alt+<key> shortcuts in Helix mode (`Alt+;` flip selection, `Alt+d` delete without yank, `Alt+`` uppercase).
+motion_handle_alt_key :: (m: &MotionState, b: &TextBuffer, key_ch: u8) -> MotionAction {
+    res: MotionAction;
+    if m.style != .Helix || m.mode == .Insert do return res;
+
+    if key_ch == ';' {
+        if b.has_sel {
+            tl := b.sel_anchor_line; tc := b.sel_anchor_col;
+            b.sel_anchor_line = b.cursor_line;
+            b.sel_anchor_col  = b.cursor_col;
+            b.cursor_line     = tl;
+            b.cursor_col      = tc;
+            res.scroll_cursor = true;
+        }
+        res.consumed = true;
+    } elseif key_ch == 'd' {
+        helix_apply_delete(m, b, false, false, &res);
+        res.consumed = true;
+    } elseif key_ch == '`' {
+        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+        if !act {
+            sl = b.cursor_line; sc = b.cursor_col;
+            el = b.cursor_line; ec = b.cursor_col + 1;
+        }
+        buffer_change_case_range(b, sl, sc, el, ec, 2);
+        res.buffer_modified = true;
+        res.consumed = true;
+    }
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// Main Character Dispatch (Vim & Helix Modal Modes)
+// -----------------------------------------------------------------------------
+
+motion_handle_char :: (
+    m: &MotionState,
+    b: &TextBuffer,
+    ch: u8,
+    clip_text: str = "",
+    tab_size: i32 = 4,
+    auto_indent: bool = true
+) -> MotionAction {
+    if m.style == .Vim   do return vim_handle_char(m, b, ch, clip_text, tab_size, auto_indent);
+    if m.style == .Helix do return helix_handle_char(m, b, ch, clip_text, tab_size, auto_indent);
+    return .{};
+}
+
+// =============================================================================
+// VIM MOTION ENGINE
+// =============================================================================
+
+#local
+vim_apply_op_range :: (
+    m: &MotionState, b: &TextBuffer,
+    op: PendingOp,
+    sl, sc, el, ec: i32,
+    linewise: bool,
+    tab_size: i32,
+    res: &MotionAction
+) {
+    switch op {
+        case .Yank {
+            if linewise {
+                txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
+                set_register(m, txt, true);
+            } else {
+                txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
+                set_register(m, txt, false);
+            }
+            res.yank_to_clip = true;
+            b.cursor_line = sl;
+            b.cursor_col  = sc;
+            vim_clamp_normal_cursor(b);
+        }
+        case .Delete {
+            if linewise {
+                txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
+                set_register(m, txt, true);
+                buffer_delete_lines_range(b, sl, el, true);
+            } else {
+                txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
+                set_register(m, txt, false);
+                buffer_delete_range(b, sl, sc, el, ec, true);
+            }
+            vim_clamp_normal_cursor(b);
+            res.yank_to_clip    = true;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+        case .Change {
+            if linewise {
+                txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
+                set_register(m, txt, true);
+                buffer_push_undo(b);
+                // Keep indentation of first line, clear lines sl..el into one blank indented line
+                indent := buffer_line_first_non_ws(b, sl);
+                if el > sl {
+                    for _ in 0 .. (el - sl) {
+                        delete(&b.lines[sl + 1]);
+                        Array.remove_at(&b.lines, sl + 1);
+                    }
+                }
+                b.lines[sl].count = indent;
+                b.cursor_line = sl;
+                b.cursor_col  = indent;
+                b.has_sel     = false;
+                b.dirty       = true;
+                b.version    += 1;
+            } else {
+                txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
+                set_register(m, txt, false);
+                buffer_delete_range(b, sl, sc, el, ec, true);
+            }
+            m.mode = .Insert;
+            res.yank_to_clip    = true;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+        case .Indent {
+            buffer_indent_lines(b, sl, el, tab_size);
+            res.buffer_modified = true;
+        }
+        case .Dedent {
+            buffer_dedent_lines(b, sl, el, tab_size);
+            res.buffer_modified = true;
+        }
+        case _ {}
+    }
+}
+
+#local
+vim_execute_motion :: (
+    m: &MotionState, b: &TextBuffer,
+    ch: u8, count: i32,
+    for_op: PendingOp
+) -> (moved: bool, linewise: bool, inclusive: bool) {
+    switch ch {
+        case 'h' {
+            for _ in 0 .. count {
+                if b.cursor_col > 0 do b.cursor_col -= 1;
+            }
+            return true, false, false;
+        }
+        case 'l' {
+            for _ in 0 .. count {
+                b.cursor_col += 1;
+            }
+            if for_op == .None do vim_clamp_normal_cursor(b); else do buffer_clamp_cursor(b);
+            return true, false, false;
+        }
+        case 'j' {
+            b.cursor_line += count;
+            vim_clamp_normal_cursor(b);
+            return true, true, false;
+        }
+        case 'k' {
+            b.cursor_line -= count;
+            vim_clamp_normal_cursor(b);
+            return true, true, false;
+        }
+        case '0' {
+            b.cursor_col = 0;
+            return true, false, false;
+        }
+        case '^', '_' {
+            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            return true, false, false;
+        }
+        case '$' {
+            if count > 1 {
+                b.cursor_line += count - 1;
+                buffer_clamp_cursor(b);
+            }
+            ln_len := b.lines[b.cursor_line].count;
+            if for_op != .None {
+                b.cursor_col = ln_len;
+                return true, false, false;
+            }
+            b.cursor_col = (ln_len - 1) if ln_len > 0 else 0;
+            return true, false, true;
+        }
+        case 'w' {
+            for _ in 0 .. count do buffer_move_word_forward(b, false);
+            return true, false, false;
+        }
+        case 'W' {
+            for _ in 0 .. count do buffer_move_word_forward(b, true);
+            return true, false, false;
+        }
+        case 'b' {
+            for _ in 0 .. count do buffer_move_word_backward(b, false);
+            return true, false, false;
+        }
+        case 'B' {
+            for _ in 0 .. count do buffer_move_word_backward(b, true);
+            return true, false, false;
+        }
+        case 'e' {
+            for _ in 0 .. count do buffer_move_word_end(b, false);
+            return true, false, true;
+        }
+        case 'E' {
+            for _ in 0 .. count do buffer_move_word_end(b, true);
+            return true, false, true;
+        }
+        case 'G' {
+            if m.count > 0 {
+                b.cursor_line = m.count - 1;
+            } else {
+                b.cursor_line = b.lines.count - 1;
+            }
+            buffer_clamp_cursor(b);
+            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            return true, true, false;
+        }
+        case '{' {
+            for _ in 0 .. count do buffer_move_paragraph(b, false);
+            return true, true, false;
+        }
+        case '}' {
+            for _ in 0 .. count do buffer_move_paragraph(b, true);
+            return true, true, false;
+        }
+        case '%' {
+            ml, mc, ok := buffer_find_matching_bracket(b);
+            if ok {
+                b.cursor_line = ml;
+                b.cursor_col  = mc;
+                return true, false, true;
+            }
+            return false, false, false;
+        }
+        case ';', ',' {
+            if m.last_find_ch == 0 do return false, false, false;
+            fwd := m.last_find_fwd if ch == ';' else !m.last_find_fwd;
+            found_any := false;
+            for _ in 0 .. count {
+                fc, ok := buffer_find_char_on_line(b, m.last_find_ch, fwd, m.last_find_till);
+                if ok {
+                    b.cursor_col = fc;
+                    found_any = true;
+                }
+            }
+            return found_any, false, fwd;
+        }
+        case _ do return false, false, false;
+    }
+}
+
+#local
+vim_finish_motion_with_op :: (
+    m: &MotionState, b: &TextBuffer,
+    start_line, start_col: i32,
+    linewise, inclusive: bool,
+    tab_size: i32,
+    res: &MotionAction
+) {
+    op := m.pending_op;
+    motion_clear_pending(m);
+    if op == .None {
+        if m.mode == .Normal do vim_clamp_normal_cursor(b);
+        res.scroll_cursor = true;
+        return;
+    }
+
+    el := b.cursor_line;
+    ec := b.cursor_col;
+    sl := start_line;
+    sc := start_col;
+    if sl > el || (sl == el && sc > ec) {
+        tl := sl; tc := sc; sl = el; sc = ec; el = tl; ec = tc;
+    }
+    if !linewise && inclusive {
+        if ec < b.lines[el].count do ec += 1;
+    }
+    vim_apply_op_range(m, b, op, sl, sc, el, ec, linewise, tab_size, res);
+}
+
+#local
+vim_handle_char :: (
+    m: &MotionState, b: &TextBuffer,
+    ch: u8, clip_text: str,
+    tab_size: i32, auto_indent: bool
+) -> MotionAction {
+    res: MotionAction;
+    res.consumed = true;
+
+    // 1. Pending single-character prefixes: r<ch>, f/F/t/T<ch>, i/a<obj>, g<ch>
+    if m.pending_prefix == .Replace {
+        m.pending_prefix = .None;
+        cnt := effective_count(m);
+        motion_clear_pending(m);
+        if m.mode == .Visual || m.mode == .VisualLine {
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            if act {
+                buffer_replace_range_with_char(b, sl, sc, el, ec, ch);
+                m.mode = .Normal;
+                b.has_sel = false;
+                res.buffer_modified = true;
+            }
+        } else {
+            ln := &b.lines[b.cursor_line];
+            if b.cursor_col < ln.count {
+                end_c := b.cursor_col + cnt;
+                if end_c > ln.count do end_c = ln.count;
+                buffer_replace_range_with_char(b, b.cursor_line, b.cursor_col, b.cursor_line, end_c, ch);
+                res.buffer_modified = true;
+            }
+        }
+        return res;
+    }
+
+    if m.pending_prefix == .FindF || m.pending_prefix == .FindFBack ||
+       m.pending_prefix == .FindT || m.pending_prefix == .FindTBack {
+        fwd  := m.pending_prefix == .FindF || m.pending_prefix == .FindT;
+        till := m.pending_prefix == .FindT || m.pending_prefix == .FindTBack;
+        m.pending_prefix = .None;
+        m.last_find_ch   = ch;
+        m.last_find_fwd  = fwd;
+        m.last_find_till = till;
+
+        cnt := effective_count(m);
+        sl := b.cursor_line; sc := b.cursor_col;
+        found := false;
+        for _ in 0 .. cnt {
+            fc, ok := buffer_find_char_on_line(b, ch, fwd, till);
+            if ok {
+                b.cursor_col = fc;
+                found = true;
+            }
+        }
+        if found {
+            vim_finish_motion_with_op(m, b, sl, sc, false, fwd, tab_size, &res);
+        } else {
+            motion_clear_pending(m);
+        }
+        return res;
+    }
+
+    if m.pending_prefix == .TextObjIn || m.pending_prefix == .TextObjOut {
+        around := m.pending_prefix == .TextObjOut;
+        m.pending_prefix = .None;
+        sl, sc, el, ec, ok := resolve_text_object(b, ch, around);
+        if ok {
+            if m.pending_op != .None {
+                op := m.pending_op;
+                motion_clear_pending(m);
+                vim_apply_op_range(m, b, op, sl, sc, el, ec, false, tab_size, &res);
+            } elseif m.mode == .Visual || m.mode == .VisualLine {
+                m.mode = .Visual;
+                b.has_sel         = true;
+                b.sel_anchor_line = sl;
+                b.sel_anchor_col  = sc;
+                b.cursor_line     = el;
+                b.cursor_col      = (ec - 1) if ec > 0 else 0;
+                motion_clear_pending(m);
+            }
+        } else {
+            motion_clear_pending(m);
+        }
+        return res;
+    }
+
+    if m.pending_prefix == .G {
+        m.pending_prefix = .None;
+        cnt := effective_count(m);
+        sl := b.cursor_line; sc := b.cursor_col;
+        if ch == 'g' {
+            target := (m.count - 1) if m.count > 0 else 0;
+            b.cursor_line = target;
+            buffer_clamp_cursor(b);
+            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            vim_finish_motion_with_op(m, b, sl, sc, true, false, tab_size, &res);
+        } elseif ch == 'd' {
+            motion_clear_pending(m);
+            res.req_definition = true;
+        } elseif ch == 'e' {
+            for _ in 0 .. cnt do buffer_move_word_prev_end(b, false);
+            vim_finish_motion_with_op(m, b, sl, sc, false, true, tab_size, &res);
+        } elseif ch == 'E' {
+            for _ in 0 .. cnt do buffer_move_word_prev_end(b, true);
+            vim_finish_motion_with_op(m, b, sl, sc, false, true, tab_size, &res);
+        } else {
+            motion_clear_pending(m);
+        }
+        return res;
+    }
+
+    // 2. Numeric count prefix (`1`-`9`, or `0` when count already started)
+    if (ch >= '1' && ch <= '9') || (ch == '0' && m.count > 0) {
+        m.count = m.count * 10 + cast(i32) (ch - '0');
+        if m.count > 9999 do m.count = 9999;
+        return res;
+    }
+
+    // 3. Doubled operators (`dd`, `cc`, `yy`, `>>`, `<<`) & operator text-object prefixes (`i`/`a`)
+    if m.pending_op != .None {
+        if ch == 'i' { m.pending_prefix = .TextObjIn;  return res; }
+        if ch == 'a' { m.pending_prefix = .TextObjOut; return res; }
+        if ch == 'g' { m.pending_prefix = .G;          return res; }
+        if ch == 'f' { m.pending_prefix = .FindF;      return res; }
+        if ch == 'F' { m.pending_prefix = .FindFBack;  return res; }
+        if ch == 't' { m.pending_prefix = .FindT;      return res; }
+        if ch == 'T' { m.pending_prefix = .FindTBack;  return res; }
+
+        is_doubled :=
+            (m.pending_op == .Delete && ch == 'd') ||
+            (m.pending_op == .Change && ch == 'c') ||
+            (m.pending_op == .Yank   && ch == 'y') ||
+            (m.pending_op == .Indent && ch == '>') ||
+            (m.pending_op == .Dedent && ch == '<');
+        if is_doubled {
+            op  := m.pending_op;
+            cnt := effective_count(m);
+            motion_clear_pending(m);
+            sl := b.cursor_line;
+            el := sl + cnt - 1;
+            if el >= b.lines.count do el = b.lines.count - 1;
+            vim_apply_op_range(m, b, op, sl, 0, el, b.lines[el].count, true, tab_size, &res);
+            return res;
+        }
+
+        // Motion following operator (e.g. `dw`, `c$`, `y%`, `3dj`)
+        cnt := effective_count(m);
+        sl := b.cursor_line; sc := b.cursor_col;
+        moved, linewise, inclusive := vim_execute_motion(m, b, ch, cnt, m.pending_op);
+        if moved {
+            vim_finish_motion_with_op(m, b, sl, sc, linewise, inclusive, tab_size, &res);
+        } else {
+            motion_clear_pending(m);
+        }
+        return res;
+    }
+
+    // 4. Visual / Visual-Line specific actions
+    if m.mode == .Visual || m.mode == .VisualLine {
+        if ch == 'i' { m.pending_prefix = .TextObjIn;  return res; }
+        if ch == 'a' { m.pending_prefix = .TextObjOut; return res; }
+        if ch == 'o' {
+            // Swap anchor and cursor
+            tl := b.sel_anchor_line; tc := b.sel_anchor_col;
+            b.sel_anchor_line = b.cursor_line;
+            b.sel_anchor_col  = b.cursor_col;
+            b.cursor_line     = tl;
+            b.cursor_col      = tc;
+            res.scroll_cursor = true;
+            return res;
+        }
+        if ch == 'v' {
+            if m.mode == .Visual {
+                m.mode = .Normal;
+                buffer_clear_selection(b);
+            } else {
+                m.mode = .Visual;
+            }
+            return res;
+        }
+        if ch == 'V' {
+            if m.mode == .VisualLine {
+                m.mode = .Normal;
+                buffer_clear_selection(b);
+            } else {
+                m.mode = .VisualLine;
+            }
+            return res;
+        }
+        if ch == 'd' || ch == 'x' || ch == 'c' || ch == 'y' || ch == '>' || ch == '<' || ch == '~' || ch == 'J' {
+            sl, sc, el, ec, lw, act := motion_get_visual_bounds(m, b);
+            motion_clear_pending(m);
+            m.mode = .Normal;
+            b.has_sel = false;
+            if act {
+                if ch == 'd' || ch == 'x' {
+                    vim_apply_op_range(m, b, .Delete, sl, sc, el, ec, lw, tab_size, &res);
+                } elseif ch == 'c' {
+                    vim_apply_op_range(m, b, .Change, sl, sc, el, ec, lw, tab_size, &res);
+                } elseif ch == 'y' {
+                    vim_apply_op_range(m, b, .Yank, sl, sc, el, ec, lw, tab_size, &res);
+                } elseif ch == '>' {
+                    vim_apply_op_range(m, b, .Indent, sl, sc, el, ec, true, tab_size, &res);
+                } elseif ch == '<' {
+                    vim_apply_op_range(m, b, .Dedent, sl, sc, el, ec, true, tab_size, &res);
+                } elseif ch == '~' {
+                    buffer_change_case_range(b, sl, sc, el, ec, 0);
+                    res.buffer_modified = true;
+                } elseif ch == 'J' {
+                    buffer_join_lines(b, sl, el);
+                    res.buffer_modified = true;
+                }
+            }
+            return res;
+        }
+        if ch == 'r' {
+            m.pending_prefix = .Replace;
+            return res;
+        }
+    }
+
+    // 5. Standard Vim Normal & Visual motion/prefix/command dispatch
+    cnt := effective_count(m);
+
+    // Prefix triggers
+    if ch == 'g' { m.pending_prefix = .G;         return res; }
+    if ch == 'f' { m.pending_prefix = .FindF;     return res; }
+    if ch == 'F' { m.pending_prefix = .FindFBack; return res; }
+    if ch == 't' { m.pending_prefix = .FindT;     return res; }
+    if ch == 'T' { m.pending_prefix = .FindTBack; return res; }
+    if ch == 'r' { m.pending_prefix = .Replace;   return res; }
+
+    // Operators (Normal mode)
+    if ch == 'd' { m.pending_op = .Delete; return res; }
+    if ch == 'c' { m.pending_op = .Change; return res; }
+    if ch == 'y' { m.pending_op = .Yank;   return res; }
+    if ch == '>' { m.pending_op = .Indent; return res; }
+    if ch == '<' { m.pending_op = .Dedent; return res; }
+
+    // Pure motions
+    moved, _lw, _inc := vim_execute_motion(m, b, ch, cnt, .None);
+    if moved {
+        motion_clear_pending(m);
+        res.scroll_cursor = true;
+        return res;
+    }
+
+    // Normal-mode commands
+    motion_clear_pending(m);
+    switch ch {
+        case 'K' {
+            res.req_hover = true;
+        }
+        case 'v' {
+            m.mode            = .Visual;
+            b.has_sel         = true;
+            b.sel_anchor_line = b.cursor_line;
+            b.sel_anchor_col  = b.cursor_col;
+        }
+        case 'V' {
+            m.mode            = .VisualLine;
+            b.has_sel         = true;
+            b.sel_anchor_line = b.cursor_line;
+            b.sel_anchor_col  = 0;
+        }
+        case 'i' {
+            buffer_push_undo(b);
+            m.mode = .Insert;
+        }
+        case 'I' {
+            buffer_push_undo(b);
+            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            m.mode = .Insert;
+        }
+        case 'a' {
+            buffer_push_undo(b);
+            if b.cursor_col < b.lines[b.cursor_line].count do b.cursor_col += 1;
+            m.mode = .Insert;
+        }
+        case 'A' {
+            buffer_push_undo(b);
+            b.cursor_col = b.lines[b.cursor_line].count;
+            m.mode = .Insert;
+        }
+        case 'o' {
+            buffer_open_line_below(b, auto_indent);
+            m.mode = .Insert;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+        case 'O' {
+            buffer_open_line_above(b, auto_indent);
+            m.mode = .Insert;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+        case 'x' {
+            ln_len := b.lines[b.cursor_line].count;
+            if b.cursor_col < ln_len {
+                ec := b.cursor_col + cnt;
+                if ec > ln_len do ec = ln_len;
+                vim_apply_op_range(m, b, .Delete, b.cursor_line, b.cursor_col, b.cursor_line, ec, false, tab_size, &res);
+            }
+        }
+        case 'X' {
+            if b.cursor_col > 0 {
+                sc := b.cursor_col - cnt;
+                if sc < 0 do sc = 0;
+                vim_apply_op_range(m, b, .Delete, b.cursor_line, sc, b.cursor_line, b.cursor_col, false, tab_size, &res);
+            }
+        }
+        case 's' {
+            ln_len := b.lines[b.cursor_line].count;
+            ec := b.cursor_col + cnt;
+            if ec > ln_len do ec = ln_len;
+            if b.cursor_col < ec {
+                vim_apply_op_range(m, b, .Change, b.cursor_line, b.cursor_col, b.cursor_line, ec, false, tab_size, &res);
+            } else {
+                buffer_push_undo(b);
+                m.mode = .Insert;
+            }
+        }
+        case 'S' {
+            el := b.cursor_line + cnt - 1;
+            if el >= b.lines.count do el = b.lines.count - 1;
+            vim_apply_op_range(m, b, .Change, b.cursor_line, 0, el, b.lines[el].count, true, tab_size, &res);
+        }
+        case 'D' {
+            ln_len := b.lines[b.cursor_line].count;
+            if b.cursor_col < ln_len {
+                vim_apply_op_range(m, b, .Delete, b.cursor_line, b.cursor_col, b.cursor_line, ln_len, false, tab_size, &res);
+            }
+        }
+        case 'C' {
+            ln_len := b.lines[b.cursor_line].count;
+            if b.cursor_col < ln_len {
+                vim_apply_op_range(m, b, .Change, b.cursor_line, b.cursor_col, b.cursor_line, ln_len, false, tab_size, &res);
+            } else {
+                buffer_push_undo(b);
+                m.mode = .Insert;
+            }
+        }
+        case 'Y' {
+            el := b.cursor_line + cnt - 1;
+            if el >= b.lines.count do el = b.lines.count - 1;
+            vim_apply_op_range(m, b, .Yank, b.cursor_line, 0, el, b.lines[el].count, true, tab_size, &res);
+        }
+        case 'J' {
+            el := b.cursor_line + cnt;
+            if el >= b.lines.count do el = b.lines.count - 1;
+            buffer_join_lines(b, b.cursor_line, el);
+            res.buffer_modified = true;
+        }
+        case '~' {
+            ln_len := b.lines[b.cursor_line].count;
+            if b.cursor_col < ln_len {
+                ec := b.cursor_col + cnt;
+                if ec > ln_len do ec = ln_len;
+                buffer_change_case_range(b, b.cursor_line, b.cursor_col, b.cursor_line, ec, 0);
+                b.cursor_col = ec;
+                vim_clamp_normal_cursor(b);
+                res.buffer_modified = true;
+            }
+        }
+        case 'p', 'P' {
+            above := ch == 'P';
+            txt := clip_text if clip_text.count > 0 else m.register_text;
+            if txt.count > 0 {
+                is_lw := (txt[txt.count - 1] == '\n') || (clip_text.count == 0 && m.register_lines);
+                for _ in 0 .. cnt {
+                    if is_lw {
+                        buffer_paste_linewise(b, txt, above);
+                    } else {
+                        if !above && b.cursor_col < b.lines[b.cursor_line].count {
+                            b.cursor_col += 1;
+                        }
+                        buffer_insert_text(b, txt);
+                        if b.cursor_col > 0 do b.cursor_col -= 1;
+                    }
+                }
+                vim_clamp_normal_cursor(b);
+                res.buffer_modified = true;
+                res.scroll_cursor   = true;
+            }
+        }
+        case 'u' {
+            for _ in 0 .. cnt {
+                if buffer_undo(b) {
+                    res.buffer_modified = true;
+                    res.scroll_cursor   = true;
+                }
+            }
+            vim_clamp_normal_cursor(b);
+        }
+        case _ {
+            res.consumed = false;
+        }
+    }
+    return res;
+}
+
+// =============================================================================
+// HELIX MOTION ENGINE (Selection-First)
+// =============================================================================
+
+#local
+helix_prepare_move :: (m: &MotionState, b: &TextBuffer, select_motion: bool) {
+    m.helix_line_sel = false;
+    if m.mode == .Select {
+        buffer_start_selection(b);
+    } elseif select_motion {
+        // Helix word/find motions start a fresh selection from current cursor
+        b.has_sel         = true;
+        b.sel_anchor_line = b.cursor_line;
+        b.sel_anchor_col  = b.cursor_col;
+    } else {
+        buffer_clear_selection(b);
+    }
+}
+
+#local
+helix_apply_delete :: (m: &MotionState, b: &TextBuffer, yank: bool, enter_insert: bool, res: &MotionAction) {
+    sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+    is_lw := m.helix_line_sel;
+    m.helix_line_sel = false;
+
+    if act {
+        if is_lw {
+            txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
+            if yank { set_register(m, txt, true); res.yank_to_clip = true; }
+            if enter_insert {
+                buffer_push_undo(b);
+                indent := buffer_line_first_non_ws(b, sl);
+                if el > sl {
+                    for _ in 0 .. (el - sl) {
+                        delete(&b.lines[sl + 1]);
+                        Array.remove_at(&b.lines, sl + 1);
+                    }
+                }
+                b.lines[sl].count = indent;
+                b.cursor_line = sl;
+                b.cursor_col  = indent;
+                b.has_sel     = false;
+                b.dirty       = true;
+                b.version    += 1;
+            } else {
+                buffer_delete_lines_range(b, sl, el, true);
+            }
+        } else {
+            txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
+            if yank { set_register(m, txt, false); res.yank_to_clip = true; }
+            buffer_delete_range(b, sl, sc, el, ec, true);
+        }
+        res.buffer_modified = true;
+        res.scroll_cursor   = true;
+    } else {
+        // No selection: delete char under cursor
+        ln_len := b.lines[b.cursor_line].count;
+        if b.cursor_col < ln_len {
+            txt := buffer_get_range_text(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, context.temp_allocator);
+            if yank { set_register(m, txt, false); res.yank_to_clip = true; }
+            buffer_delete_range(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, true);
+            res.buffer_modified = true;
+        } elseif enter_insert {
+            buffer_push_undo(b);
+        }
+    }
+
+    m.mode = .Insert if enter_insert else .Normal;
+}
+
+#local
+helix_handle_char :: (
+    m: &MotionState, b: &TextBuffer,
+    ch: u8, clip_text: str,
+    tab_size: i32, auto_indent: bool
+) -> MotionAction {
+    res: MotionAction;
+    res.consumed = true;
+
+    // 1. Pending prefixes: r<ch>, f/F/t/T<ch>, g<ch>, m<ch>, mi/ma<obj>
+    if m.pending_prefix == .Replace {
+        m.pending_prefix = .None;
+        motion_clear_pending(m);
+        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+        if act {
+            buffer_replace_range_with_char(b, sl, sc, el, ec, ch);
+            res.buffer_modified = true;
+        } elseif b.cursor_col < b.lines[b.cursor_line].count {
+            buffer_replace_char(b, ch);
+            res.buffer_modified = true;
+        }
+        return res;
+    }
+
+    if m.pending_prefix == .FindF || m.pending_prefix == .FindFBack ||
+       m.pending_prefix == .FindT || m.pending_prefix == .FindTBack {
+        fwd  := m.pending_prefix == .FindF || m.pending_prefix == .FindT;
+        till := m.pending_prefix == .FindT || m.pending_prefix == .FindTBack;
+        cnt  := effective_count(m);
+        motion_clear_pending(m);
+        m.last_find_ch   = ch;
+        m.last_find_fwd  = fwd;
+        m.last_find_till = till;
+
+        helix_prepare_move(m, b, true);
+        found := false;
+        for _ in 0 .. cnt {
+            fc, ok := buffer_find_char_on_line(b, ch, fwd, till);
+            if ok {
+                b.cursor_col = fc;
+                found = true;
+            }
+        }
+        if found && fwd && b.cursor_col < b.lines[b.cursor_line].count {
+            b.cursor_col += 1; // Include matched char in half-open selection
+        }
+        if !found && m.mode != .Select {
+            buffer_clear_selection(b);
+        }
+        res.scroll_cursor = true;
+        return res;
+    }
+
+    if m.pending_prefix == .G {
+        cnt := effective_count(m);
+        motion_clear_pending(m);
+        if ch == 'd' {
+            res.req_definition = true;
+            return res;
+        }
+        helix_prepare_move(m, b, false);
+        switch ch {
+            case 'g' {
+                b.cursor_line = (cnt - 1) if cnt > 1 else 0;
+                buffer_clamp_cursor(b);
+                b.cursor_col = 0;
+                res.scroll_cursor = true;
+            }
+            case 'e' {
+                b.cursor_line = b.lines.count - 1;
+                b.cursor_col  = 0;
+                res.scroll_cursor = true;
+            }
+            case 'h' {
+                b.cursor_col = 0;
+                res.scroll_cursor = true;
+            }
+            case 'l' {
+                b.cursor_col = b.lines[b.cursor_line].count;
+                res.scroll_cursor = true;
+            }
+            case 's' {
+                b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+                res.scroll_cursor = true;
+            }
+            case _ {}
+        }
+        return res;
+    }
+
+    if m.pending_prefix == .HelixMatch {
+        if ch == 'm' {
+            motion_clear_pending(m);
+            ml, mc, ok := buffer_find_matching_bracket(b);
+            if ok {
+                helix_prepare_move(m, b, false);
+                b.cursor_line = ml;
+                b.cursor_col  = mc;
+                res.scroll_cursor = true;
+            }
+            return res;
+        }
+        if ch == 'i' {
+            m.pending_prefix = .TextObjIn;
+            return res;
+        }
+        if ch == 'a' {
+            m.pending_prefix = .TextObjOut;
+            return res;
+        }
+        motion_clear_pending(m);
+        return res;
+    }
+
+    if m.pending_prefix == .TextObjIn || m.pending_prefix == .TextObjOut {
+        around := m.pending_prefix == .TextObjOut;
+        motion_clear_pending(m);
+        sl, sc, el, ec, ok := resolve_text_object(b, ch, around);
+        if ok {
+            b.has_sel         = true;
+            b.sel_anchor_line = sl;
+            b.sel_anchor_col  = sc;
+            b.cursor_line     = el;
+            b.cursor_col      = ec;
+            m.helix_line_sel  = false;
+            res.scroll_cursor = true;
+        }
+        return res;
+    }
+
+    // 2. Numeric count prefix
+    if (ch >= '1' && ch <= '9') || (ch == '0' && m.count > 0) {
+        m.count = m.count * 10 + cast(i32) (ch - '0');
+        if m.count > 9999 do m.count = 9999;
+        return res;
+    }
+
+    // 3. Prefix triggers
+    if ch == 'g' { m.pending_prefix = .G;          return res; }
+    if ch == 'm' { m.pending_prefix = .HelixMatch; return res; }
+    if ch == 'f' { m.pending_prefix = .FindF;      return res; }
+    if ch == 'F' { m.pending_prefix = .FindFBack;  return res; }
+    if ch == 't' { m.pending_prefix = .FindT;      return res; }
+    if ch == 'T' { m.pending_prefix = .FindTBack;  return res; }
+    if ch == 'r' { m.pending_prefix = .Replace;    return res; }
+
+    cnt := effective_count(m);
+    has_cnt := m.count > 0;
+    motion_clear_pending(m);
+
+    switch ch {
+        // Basic directional movement
+        case 'h' {
+            helix_prepare_move(m, b, false);
+            b.cursor_col -= cnt;
+            buffer_clamp_cursor(b);
+            res.scroll_cursor = true;
+        }
+        case 'l' {
+            helix_prepare_move(m, b, false);
+            b.cursor_col += cnt;
+            buffer_clamp_cursor(b);
+            res.scroll_cursor = true;
+        }
+        case 'j' {
+            helix_prepare_move(m, b, false);
+            b.cursor_line += cnt;
+            buffer_clamp_cursor(b);
+            res.scroll_cursor = true;
+        }
+        case 'k' {
+            helix_prepare_move(m, b, false);
+            b.cursor_line -= cnt;
+            buffer_clamp_cursor(b);
+            res.scroll_cursor = true;
+        }
+
+        // Selection-first word motions
+        case 'w', 'W' {
+            big := ch == 'W';
+            helix_prepare_move(m, b, true);
+            for _ in 0 .. cnt do buffer_move_word_forward(b, big);
+            res.scroll_cursor = true;
+        }
+        case 'b', 'B' {
+            big := ch == 'B';
+            helix_prepare_move(m, b, true);
+            for _ in 0 .. cnt do buffer_move_word_backward(b, big);
+            res.scroll_cursor = true;
+        }
+        case 'e', 'E' {
+            big := ch == 'E';
+            helix_prepare_move(m, b, true);
+            for _ in 0 .. cnt do buffer_move_word_end(b, big);
+            if b.cursor_col < b.lines[b.cursor_line].count do b.cursor_col += 1;
+            res.scroll_cursor = true;
+        }
+
+        // Line selection (`x` selects line & extends down on repeat; `X` extends to line bounds)
+        case 'x' {
+            if !b.has_sel || !m.helix_line_sel {
+                b.has_sel         = true;
+                b.sel_anchor_line = b.cursor_line;
+                b.sel_anchor_col  = 0;
+                end_l := b.cursor_line + cnt - 1;
+                if end_l >= b.lines.count do end_l = b.lines.count - 1;
+                b.cursor_line     = end_l;
+                b.cursor_col      = b.lines[end_l].count;
+                m.helix_line_sel  = true;
+            } else {
+                end_l := b.cursor_line + cnt;
+                if end_l >= b.lines.count do end_l = b.lines.count - 1;
+                b.cursor_line = end_l;
+                b.cursor_col  = b.lines[end_l].count;
+            }
+            res.scroll_cursor = true;
+        }
+        case 'X' {
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+            if !act { sl = b.cursor_line; el = b.cursor_line; }
+            b.has_sel         = true;
+            b.sel_anchor_line = sl;
+            b.sel_anchor_col  = 0;
+            b.cursor_line     = el;
+            b.cursor_col      = b.lines[el].count;
+            m.helix_line_sel  = true;
+            res.scroll_cursor = true;
+        }
+
+        // Select all (`%`), collapse (`;`), toggle Select/extend (`v`), goto line (`G`)
+        case '%' {
+            buffer_select_all(b);
+            m.helix_line_sel = false;
+        }
+        case ';' {
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+        }
+        case 'v' {
+            if m.mode == .Select {
+                m.mode = .Normal;
+            } else {
+                m.mode = .Select;
+                buffer_start_selection(b);
+            }
+        }
+        case 'G' {
+            helix_prepare_move(m, b, false);
+            if has_cnt {
+                b.cursor_line = cnt - 1;
+            } else {
+                b.cursor_line = b.lines.count - 1;
+            }
+            buffer_clamp_cursor(b);
+            b.cursor_col = 0;
+            res.scroll_cursor = true;
+        }
+
+        // Actions on selection
+        case 'd' {
+            helix_apply_delete(m, b, true, false, &res);
+        }
+        case 'c' {
+            helix_apply_delete(m, b, true, true, &res);
+        }
+        case 'y' {
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            if act {
+                if m.helix_line_sel {
+                    txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
+                    set_register(m, txt, true);
+                } else {
+                    txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
+                    set_register(m, txt, false);
+                }
+            } else {
+                ln_len := b.lines[b.cursor_line].count;
+                if b.cursor_col < ln_len {
+                    txt := buffer_get_range_text(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, context.temp_allocator);
+                    set_register(m, txt, false);
+                }
+            }
+            res.yank_to_clip = true;
+            m.mode = .Normal;
+        }
+        case 'p', 'P' {
+            above := ch == 'P';
+            txt := clip_text if clip_text.count > 0 else m.register_text;
+            if txt.count > 0 {
+                is_lw := (txt[txt.count - 1] == '\n') || (clip_text.count == 0 && m.register_lines);
+                sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+                buffer_clear_selection(b);
+                m.helix_line_sel = false;
+                if is_lw {
+                    b.cursor_line = sl if above else el;
+                    for _ in 0 .. cnt do buffer_paste_linewise(b, txt, above);
+                } else {
+                    if act {
+                        if above {
+                            b.cursor_line = sl; b.cursor_col = sc;
+                        } else {
+                            b.cursor_line = el; b.cursor_col = ec;
+                        }
+                    } elseif !above && b.cursor_col < b.lines[b.cursor_line].count {
+                        b.cursor_col += 1;
+                    }
+                    for _ in 0 .. cnt do buffer_insert_text(b, txt);
+                }
+                m.mode = .Normal;
+                res.buffer_modified = true;
+                res.scroll_cursor   = true;
+            }
+        }
+        case '>' {
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+            if !act { sl = b.cursor_line; el = b.cursor_line; }
+            for _ in 0 .. cnt do buffer_indent_lines(b, sl, el, tab_size);
+            res.buffer_modified = true;
+        }
+        case '<' {
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+            if !act { sl = b.cursor_line; el = b.cursor_line; }
+            for _ in 0 .. cnt do buffer_dedent_lines(b, sl, el, tab_size);
+            res.buffer_modified = true;
+        }
+        case 'J' {
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+            if !act { sl = b.cursor_line; el = b.cursor_line; }
+            buffer_join_lines(b, sl, el);
+            m.helix_line_sel = false;
+            res.buffer_modified = true;
+        }
+        case '~', '`' {
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            if !act {
+                sl = b.cursor_line; sc = b.cursor_col;
+                el = b.cursor_line; ec = b.cursor_col + 1;
+            }
+            mode := 0 if ch == '~' else 1;
+            buffer_change_case_range(b, sl, sc, el, ec, mode);
+            res.buffer_modified = true;
+        }
+
+        // Insert entry
+        case 'i' {
+            sl, sc, _el, _ec, _lw, act := motion_get_visual_bounds(m, b);
+            if act { b.cursor_line = sl; b.cursor_col = sc; }
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_push_undo(b);
+            m.mode = .Insert;
+        }
+        case 'a' {
+            _sl, _sc, el, ec, _lw, act := motion_get_visual_bounds(m, b);
+            if act {
+                b.cursor_line = el; b.cursor_col = ec;
+            } elseif b.cursor_col < b.lines[b.cursor_line].count {
+                b.cursor_col += 1;
+            }
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_push_undo(b);
+            m.mode = .Insert;
+        }
+        case 'I' {
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_push_undo(b);
+            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            m.mode = .Insert;
+        }
+        case 'A' {
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_push_undo(b);
+            b.cursor_col = b.lines[b.cursor_line].count;
+            m.mode = .Insert;
+        }
+        case 'o' {
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_open_line_below(b, auto_indent);
+            m.mode = .Insert;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+        case 'O' {
+            buffer_clear_selection(b);
+            m.helix_line_sel = false;
+            buffer_open_line_above(b, auto_indent);
+            m.mode = .Insert;
+            res.buffer_modified = true;
+            res.scroll_cursor   = true;
+        }
+
+        // Undo / Redo (`u` / `U`) & LSP Hover (`K`)
+        case 'u' {
+            for _ in 0 .. cnt {
+                if buffer_undo(b) {
+                    res.buffer_modified = true;
+                    res.scroll_cursor   = true;
+                }
+            }
+            m.helix_line_sel = false;
+        }
+        case 'U' {
+            for _ in 0 .. cnt {
+                if buffer_redo(b) {
+                    res.buffer_modified = true;
+                    res.scroll_cursor   = true;
+                }
+            }
+            m.helix_line_sel = false;
+        }
+        case 'K' {
+            res.req_hover = true;
+        }
+        case _ {
+            res.consumed = false;
+        }
+    }
+    return res;
+}

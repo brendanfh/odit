@@ -28,7 +28,8 @@ Settings :: struct {
 
     // Editor Behavior
     tab_size:               i32;  // spaces per Tab (2, 4, or 8; default 4)
-    modal_editing:          bool; // Vim-style Normal/Insert vs Always-Insert (default true)
+    motion_mode:            str;  // "normal" | "vim" | "helix" (default "vim")
+    modal_editing:          bool; // Synced legacy flag: true when motion_mode != "normal"
     show_line_numbers:      bool; // Show gutter line numbers (default true)
     highlight_current_line: bool; // Subtle highlight on active line (default true)
     auto_indent:            bool; // Preserve leading indent on Enter (default true)
@@ -222,6 +223,7 @@ settings_defaults :: () -> Settings {
         font_path              = "",
         theme                  = "mocha",
         tab_size               = 4,
+        motion_mode            = "vim",
         modal_editing          = true,
         show_line_numbers      = true,
         highlight_current_line = true,
@@ -251,6 +253,11 @@ settings_clamp :: (s: &Settings) {
     if s.target_fps > 240 do s.target_fps = 240;
 
     if s.theme.count == 0 do s.theme = "mocha";
+
+    if !str.equal(s.motion_mode, "normal") && !str.equal(s.motion_mode, "vim") && !str.equal(s.motion_mode, "helix") {
+        s.motion_mode = "vim" if s.modal_editing else "normal";
+    }
+    s.modal_editing = !str.equal(s.motion_mode, "normal");
 }
 
 settings_load :: (path: str = "") -> bool {
@@ -270,6 +277,11 @@ settings_load :: (path: str = "") -> bool {
             g_settings = loaded;
             g_settings.theme     = str.copy(loaded.theme if loaded.theme.count > 0 else "mocha");
             g_settings.font_path = str.copy(loaded.font_path);
+            if loaded.motion_mode.count > 0 {
+                g_settings.motion_mode = str.copy(loaded.motion_mode);
+            } else {
+                g_settings.motion_mode = str.copy("vim" if loaded.modal_editing else "normal");
+            }
             settings_clamp(&g_settings);
             load_plugin_settings_from_json(contents);
             return true;
@@ -293,6 +305,7 @@ settings_save :: (path: str = "") -> bool {
     "font_path": "{}",
     "theme": "{}",
     "tab_size": {},
+    "motion_mode": "{}",
     "modal_editing": {},
     "show_line_numbers": {},
     "highlight_current_line": {},
@@ -305,6 +318,7 @@ settings_save :: (path: str = "") -> bool {
         g_settings.font_path,
         g_settings.theme,
         g_settings.tab_size,
+        g_settings.motion_mode,
         "true" if g_settings.modal_editing else "false",
         "true" if g_settings.show_line_numbers else "false",
         "true" if g_settings.highlight_current_line else "false",
@@ -342,4 +356,14 @@ settings_cycle_theme :: () -> str {
     else                                               do next = "mocha";
     g_settings.theme = str.copy(next);
     return g_settings.theme;
+}
+
+settings_cycle_motion_mode :: () -> str {
+    next := "vim";
+    if str.equal(g_settings.motion_mode, "normal")     do next = "vim";
+    elseif str.equal(g_settings.motion_mode, "vim")    do next = "helix";
+    else                                               do next = "normal";
+    g_settings.motion_mode = str.copy(next);
+    g_settings.modal_editing = !str.equal(next, "normal");
+    return g_settings.motion_mode;
 }

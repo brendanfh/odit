@@ -113,7 +113,7 @@ settings_view_update_and_draw :: (sv: &SettingsView, screen_w, screen_h: f32) ->
         if ps.registered do ps_vis += 1;
     }
     extra_ps_h := (24.0f * s + cast(f32) ps_vis * (row_h + 4.0f) + 8.0f) if ps_vis > 0 else 0.0f;
-    ph := pad * 2.0f + 36.0f * s + row_h * 11.2f + extra_ps_h + 44.0f * s;
+    ph := pad * 2.0f + 36.0f * s + row_h * 12.2f + extra_ps_h + 44.0f * s;
     if ph > screen_h - 40.0f do ph = screen_h - 40.0f;
 
     px := (screen_w - pw) * 0.5f;
@@ -224,11 +224,27 @@ settings_view_update_and_draw :: (sv: &SettingsView, screen_w, screen_h: f32) ->
     }
     cy += row_h + 4.0f;
 
-    if draw_toggle_row(ix, cy, iw, row_h, fs, "Modal Editing (Normal / Insert)", cfg.modal_editing) {
-        cfg.modal_editing = !cfg.modal_editing;
-        action = .Changed;
+    // Editing Motion Mode (Normal / Vim / Helix)
+    theme.draw_text(ix, cy + (row_h - fs) * 0.5f, "Editing Motions", fs, theme.get_color(.TextPrimary));
+    cy += row_h - 2.0f;
+
+    MotionPreset :: struct { id: str; label: str; }
+    motion_presets := MotionPreset.[
+        .{ "normal", "Normal" },
+        .{ "vim",    "Vim" },
+        .{ "helix",  "Helix" },
+    ];
+    m_pill_w := (iw - gap * 2.0f) / 3.0f;
+    for mp, midx in motion_presets {
+        bx := ix + cast(f32) midx * (m_pill_w + gap);
+        is_cur := str.equal(cfg.motion_mode, mp.id);
+        if btn_rect(bx, cy, m_pill_w, row_h - 2.0f, mp.label, fs, active = is_cur) {
+            cfg.motion_mode = str.copy(mp.id);
+            cfg.modal_editing = !str.equal(mp.id, "normal");
+            action = .Changed;
+        }
     }
-    cy += row_h + 4.0f;
+    cy += row_h + 8.0f;
 
     if draw_toggle_row(ix, cy, iw, row_h, fs, "Show Line Numbers", cfg.show_line_numbers) {
         cfg.show_line_numbers = !cfg.show_line_numbers;

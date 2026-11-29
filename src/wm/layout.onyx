@@ -1069,11 +1069,18 @@ wm_draw_chrome :: (
     theme.draw_rect(0, sy, screen_w, sb_h, theme.get_color(.BgHeader));
     raylib.DrawLine(0, cast(i32) sy, cast(i32) screen_w, cast(i32) sy, theme.get_rl(.Border));
 
-    // Mode pill (NORMAL / INSERT)
-    mode_w := 68.0f * s;
-    mode_bg := theme.get_color(.Success) if str.equal(mode_label, "INSERT") else theme.get_color(.Accent);
+    // Mode pill (NORMAL / VIM NOR / VIM INS / VIM VIS / HX NOR / HX SEL / etc.)
+    mode_tw := theme.measure_text(mode_label, fs_sm);
+    mode_w  := mode_tw + 16.0f * s;
+    if mode_w < 68.0f * s do mode_w = 68.0f * s;
+    mode_bg := theme.get_color(.Accent);
+    if str.equal(mode_label, "NORMAL") || str.contains(mode_label, "INS") {
+        mode_bg = theme.get_color(.Success);
+    } elseif str.contains(mode_label, "VIS") || str.contains(mode_label, "V-L") || str.contains(mode_label, "SEL") {
+        mode_bg = theme.get_color(.Warning);
+    }
     theme.draw_rect(6.0f, sy + 3.0f, mode_w, sb_h - 6.0f, mode_bg, 3.0f);
-    theme.draw_text(13.0f * s, sy + (sb_h - fs_sm) * 0.5f, mode_label, fs_sm, 0x11111BFF);
+    theme.draw_text(6.0f + (mode_w - mode_tw) * 0.5f, sy + (sb_h - fs_sm) * 0.5f, mode_label, fs_sm, 0x11111BFF);
 
     // Active file path + dirty star
     file_disp := active_file if active_file.count > 0 else "(untitled)";

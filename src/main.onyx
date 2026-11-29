@@ -24,6 +24,7 @@
 #load "./ui/settings_view.onyx"
 #load "./ui/find_overlay.onyx"
 #load "./editor/buffer.onyx"
+#load "./editor/motions.onyx"
 #load "./editor/lexer.onyx"
 #load "./editor/gif_cache.onyx"
 #load "./editor/view.onyx"
@@ -224,8 +225,13 @@ register_builtin_commands :: () {
     ui.palette_register(&g_app.palette, "editor.save",          "Editor: Save Active File",               "Ctrl+S",   0);
     ui.palette_register(&g_app.palette, "editor.find",          "Editor: Find Text in File",              "Ctrl+F",   0);
     ui.palette_register(&g_app.palette, "editor.find_symbol",   "LSP: Go to Symbol in File",              "Ctrl+T",   0);
-    ui.palette_register(&g_app.palette, "editor.toggle_modal",  "Editor: Toggle Modal Mode (Normal/Insert)", "",      0);
-    ui.palette_register(&g_app.palette, "editor.undo",          "Editor: Undo",                           "Ctrl+Z",   0);
+    ui.palette_register(&g_app.palette, "editor.cycle_motions", "Editor: Cycle Motion Mode (Normal / Vim / Helix)", "",      0);
+    ui.palette_register(&g_app.palette, "editor.mode_normal",   "Editor: Set Motions -> Normal (Standard)",  "",         0);
+    ui.palette_register(&g_app.palette, "editor.mode_vim",      "Editor: Set Motions -> Vim",                "",         0);
+    ui.palette_register(&g_app.palette, "editor.mode_helix",    "Editor: Set Motions -> Helix",              "",         0);
+    ui.palette_register(&g_app.palette, "editor.toggle_modal",  "Editor: Toggle Modal Mode (Normal/Vim)",    "",         0);
+    ui.palette_register(&g_app.palette, "editor.undo",          "Editor: Undo",                              "Ctrl+Z",   0);
+    ui.palette_register(&g_app.palette, "editor.redo",          "Editor: Redo",                              "Ctrl+Y",   0);
     ui.palette_register(&g_app.palette, "lsp.definition",       "LSP: Go to Definition",                  "F12 / gd", 0);
     ui.palette_register(&g_app.palette, "lsp.hover",            "LSP: Show Hover Info",                   "K",        0);
     ui.palette_register(&g_app.palette, "lsp.completion",       "LSP: Trigger Completion",                "Ctrl+Spc", 0);
@@ -251,9 +257,6 @@ apply_live_settings :: () {
     settings.settings_clamp(&settings.g_settings);
     theme.theme_apply_preset(settings.g_settings.theme);
     editor.editor_sync_settings(&g_app.ed);
-    if !settings.g_settings.modal_editing {
-        g_app.ed.mode = .Insert;
-    }
 }
 
 adjust_font_size :: (delta: f32) {
@@ -325,14 +328,37 @@ execute_command :: (cmd: &ui.CommandEntry) {
         } else {
             wm.wm_notify(&g_app.window_mgr, 3, "Failed to save file");
         }
+    } elseif str.equal(cmd.id, "editor.cycle_motions") {
+        mm := settings.settings_cycle_motion_mode();
+        apply_live_settings();
+        settings.settings_save();
+        wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Editing motions: {}", mm));
+    } elseif str.equal(cmd.id, "editor.mode_normal") {
+        settings.g_settings.motion_mode = str.copy("normal");
+        apply_live_settings();
+        settings.settings_save();
+        wm.wm_notify(&g_app.window_mgr, 1, "Editing motions: Normal (Standard)");
+    } elseif str.equal(cmd.id, "editor.mode_vim") {
+        settings.g_settings.motion_mode = str.copy("vim");
+        apply_live_settings();
+        settings.settings_save();
+        wm.wm_notify(&g_app.window_mgr, 1, "Editing motions: Vim");
+    } elseif str.equal(cmd.id, "editor.mode_helix") {
+        settings.g_settings.motion_mode = str.copy("helix");
+        apply_live_settings();
+        settings.settings_save();
+        wm.wm_notify(&g_app.window_mgr, 1, "Editing motions: Helix");
     } elseif str.equal(cmd.id, "editor.toggle_modal") {
-        settings.g_settings.modal_editing = !settings.g_settings.modal_editing;
+        next := "normal" if settings.g_settings.modal_editing else "vim";
+        settings.g_settings.motion_mode = str.copy(next);
         apply_live_settings();
         settings.settings_save();
         wm.wm_notify(&g_app.window_mgr, 1,
-            "Modal editing enabled" if settings.g_settings.modal_editing else "Always-Insert mode enabled");
+            "Editing motions: Vim" if settings.g_settings.modal_editing else "Editing motions: Normal (Standard)");
     } elseif str.equal(cmd.id, "editor.undo") {
         editor.buffer_undo(&g_app.ed.buf);
+    } elseif str.equal(cmd.id, "editor.redo") {
+        editor.buffer_redo(&g_app.ed.buf);
     } elseif str.equal(cmd.id, "editor.find") {
         ui.find_open(&g_app.find_overlay, .Text);
     } elseif str.equal(cmd.id, "editor.find_symbol") {
