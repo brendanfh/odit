@@ -24,22 +24,28 @@ RunSlot :: struct {
 }
 
 DayRecord :: struct {
-    day:             u32;
-    source_path:     str;
-    input_path:      str;
-    test_input_path: str;
-    test_p1:         RunSlot;
-    test_p2:         RunSlot;
-    real_p1:         RunSlot;
-    real_p2:         RunSlot;
-    last_error:      str;
+    day:                u32;
+    source_path:        str;
+    input_path:         str;
+    test_p1_input_path: str;
+    test_p2_input_path: str;
+    test_p1:            RunSlot;
+    test_p2:            RunSlot;
+    real_p1:            RunSlot;
+    real_p2:            RunSlot;
+    last_error:         str;
 
     // Live editable buffers for `test` expected answers (`should`)
-    p1_buf:          [64] u8;
-    p1_len:          u32;
-    p2_buf:          [64] u8;
-    p2_len:          u32;
-    source_exists:   bool;
+    p1_buf:             [64] u8;
+    p1_len:             u32;
+    p2_buf:             [64] u8;
+    p2_len:             u32;
+    source_exists:      bool;
+
+    // Cached input file byte sizes (-1 = missing, 0 = empty, >0 = populated)
+    test_p1_size:       i32;
+    test_p2_size:       i32;
+    real_size:          i32;
 }
 
 SavedSlot :: struct {
@@ -50,15 +56,17 @@ SavedSlot :: struct {
 }
 
 SavedDay :: struct {
-    day:             u32;
-    source_path:     str;
-    input_path:      str;
-    test_input_path: str;
-    test_p1:         SavedSlot;
-    test_p2:         SavedSlot;
-    real_p1:         SavedSlot;
-    real_p2:         SavedSlot;
-    last_error:      str;
+    day:                u32;
+    source_path:        str;
+    input_path:         str;
+    test_input_path:    str;
+    test_p1_input_path: str;
+    test_p2_input_path: str;
+    test_p1:            SavedSlot;
+    test_p2:            SavedSlot;
+    real_p1:            SavedSlot;
+    real_p2:            SavedSlot;
+    last_error:         str;
 }
 
 SavedState :: struct {
@@ -81,7 +89,7 @@ RunStage :: enum (u32) {
     default_slot   = 0,
     default_width  = 360.0f,
     default_height = 460.0f,
-    event_mask     = 99, // ActiveFileChanged | BufferModified | ProcessEvent | CommandInvoked
+    event_mask     = 611, // ActiveFileChanged | BufferModified | ProcessEvent | CommandInvoked | WorkspaceChanged
     allow_multiple = false,
 }
 AocPlugin :: struct {
@@ -117,13 +125,16 @@ init :: (self: &AocPlugin, window_id: u32) -> i32 {
     sdk.register_command("aoc.create_day_file", "AoC: Create Active Day Source File", "");
     sdk.register_command("aoc.run_test",        "AoC: Run Active Day Test", "");
     sdk.register_command("aoc.run_real",        "AoC: Run Active Day Real", "");
+    sdk.register_command("aoc.paste_test_p1",   "AoC: Paste Clipboard to Test Input (Part 1)", "");
+    sdk.register_command("aoc.paste_test_p2",   "AoC: Paste Clipboard to Test Input (Part 2)", "");
+    sdk.register_command("aoc.paste_real",      "AoC: Paste Clipboard to Real Input", "");
 
     if !load_state(self) {
         add_day_record(self, 1);
         add_day_record(self, 2);
         save_state(self);
     }
-    refresh_source_flags(self);
+    refresh_file_flags(self);
 
     // Sync active day from currently open editor file if it matches `day<N>.onyx`
     ap := sdk.editor_active_path(context.temp_allocator);
@@ -155,7 +166,22 @@ on_event :: (self: &AocPlugin, window_id: u32, event: sdk.Event) {
                 start_run(self, self.active_day, true);
             } elseif cmd == "aoc.run_real" {
                 start_run(self, self.active_day, false);
+            } elseif cmd == "aoc.paste_test_p1" {
+                if d := find_day(self, self.active_day); d != null {
+                    paste_clipboard_to_input(self, d, d.test_p1_input_path, &d.test_p1_size);
+                }
+            } elseif cmd == "aoc.paste_test_p2" {
+                if d := find_day(self, self.active_day); d != null {
+                    paste_clipboard_to_input(self, d, d.test_p2_input_path, &d.test_p2_size);
+                }
+            } elseif cmd == "aoc.paste_real" {
+                if d := find_day(self, self.active_day); d != null {
+                    paste_clipboard_to_input(self, d, d.input_path, &d.real_size);
+                }
             }
+        }
+        case .WorkspaceChanged {
+            refresh_file_flags(self);
         }
         case .ActiveFileChanged as path {
             if d := extract_day_from_path(path); d > 0 {
@@ -226,11 +252,78 @@ detect_source_path :: (day: u32) -> str {
 }
 
 #local
-refresh_source_flags :: (self: &AocPlugin) {
+format_byte_size :: (bytes: i32) -> str {
+    if bytes < 1024 {
+        return tprintf("{}B", bytes);
+    }
+    if bytes < 1024 * 1024 {
+        kb := cast(f32) bytes / 1024.0f;
+        if kb < 10.0f do return tprintf("{:.1}KB", kb);
+        return tprintf("{}KB", cast(i32) (kb + 0.5f));
+    }
+    mb := cast(f32) bytes / (1024.0f * 1024.0f);
+    return tprintf("{:.1}MB", mb);
+}
+
+#local
+refresh_file_flags :: (self: &AocPlugin) {
     files_js := sdk.workspace_find_files_json(".onyx", context.temp_allocator);
     for &d in self.days {
         needle := tprintf("\"{}\"", d.source_path);
         d.source_exists = str.contains(files_js, needle);
+        d.test_p1_size  = -1;
+        d.test_p2_size  = -1;
+        d.real_size     = -1;
+    }
+
+    // Query input directory metadata in one shot (never reads large file contents!)
+    dir_js := sdk.workspace_list_dir_json(self.input_dir, context.temp_allocator);
+    if dir_js.count > 0 {
+        sdk.each_json_object(dir_js, [obj] {
+            if sdk.json_get_bool(obj, "is_dir") do continue;
+            p  := sdk.json_get_str(obj, "path", context.temp_allocator);
+            sz := sdk.json_get_i32(obj, "size");
+            for &d in self.days {
+                if str.equal(p, d.test_p1_input_path) do d.test_p1_size = sz;
+                if str.equal(p, d.test_p2_input_path) do d.test_p2_size = sz;
+                if str.equal(p, d.input_path)         do d.real_size    = sz;
+            }
+        });
+    }
+}
+
+#local
+paste_clipboard_to_input :: (self: &AocPlugin, d: &DayRecord, path: str, size_out: &i32) {
+    if path.count == 0 {
+        sdk.notify(.Error, "Input file path is not configured");
+        return;
+    }
+
+    // Allocate on guest heap (not temp_allocator) so huge real AoC inputs are handled safely
+    clip := sdk.get_clipboard(context.allocator);
+    defer sdk.free_str(clip);
+
+    if clip.count == 0 {
+        sdk.notify(.Warn, "Clipboard is empty — copy your input first");
+        return;
+    }
+    if clip.count > 16 * 1024 * 1024 {
+        sdk.notify(.Error, "Clipboard exceeds 16 MB limit");
+        return;
+    }
+
+    if sdk.workspace_write_file(path, clip) {
+        *size_out = clip.count;
+        self.active_day = d.day;
+
+        // Count lines for a helpful confirmation toast
+        lines := 1;
+        for i in 0 .. clip.count {
+            if clip[i] == '\n' && i + 1 < clip.count do lines += 1;
+        }
+        sdk.notify(.Info, tprintf("Saved {} ({}, {} lines)", path, format_byte_size(clip.count), lines));
+    } else {
+        sdk.notify(.Error, tprintf("Failed to write {}", path));
     }
 }
 
@@ -243,8 +336,7 @@ create_day_boilerplate :: (self: &AocPlugin, d: &DayRecord) {
     }
 
     // Never overwrite an existing solution file — just open it!
-    existing := sdk.workspace_read_file(target, context.temp_allocator);
-    if existing.count > 0 {
+    if sdk.workspace_file_exists(target) {
         d.source_exists = true;
         sdk.editor_open(target, 1, 1);
         sdk.notify(.Info, tprintf("Opened existing {}", target));
@@ -281,13 +373,17 @@ main :: () {{
     if sdk.workspace_write_file(target, boilerplate) {
         d.source_exists = true;
         self.active_day = d.day;
-        // Also ensure empty input files exist so the runner can be tested right away
-        if d.test_input_path.count > 0 && sdk.workspace_read_file(d.test_input_path, context.temp_allocator).count == 0 {
-            sdk.workspace_write_file(d.test_input_path, "");
+        // Also ensure empty input files exist (stat-only check so huge inputs are never read)
+        if d.test_p1_input_path.count > 0 && !sdk.workspace_file_exists(d.test_p1_input_path) {
+            sdk.workspace_write_file(d.test_p1_input_path, "");
         }
-        if d.input_path.count > 0 && sdk.workspace_read_file(d.input_path, context.temp_allocator).count == 0 {
+        if d.test_p2_input_path.count > 0 && !sdk.workspace_file_exists(d.test_p2_input_path) {
+            sdk.workspace_write_file(d.test_p2_input_path, "");
+        }
+        if d.input_path.count > 0 && !sdk.workspace_file_exists(d.input_path) {
             sdk.workspace_write_file(d.input_path, "");
         }
+        refresh_file_flags(self);
         save_state(self);
         sdk.editor_open(target, 16, 5);
         sdk.notify(.Info, tprintf("Created {}", target));
@@ -300,13 +396,16 @@ main :: () {{
 add_day_record :: (self: &AocPlugin, day: u32) -> &DayRecord {
     if existing := find_day(self, day); existing != null do return existing;
     rec: DayRecord;
-    rec.day             = day;
-    rec.source_path     = detect_source_path(day);
-    rec.input_path      = sdk.copy_str(tprintf("{}/input_day{}.txt", self.input_dir, day));
-    rec.test_input_path = sdk.copy_str(tprintf("{}/test_input_day{}.txt", self.input_dir, day));
-    files_js := sdk.workspace_find_files_json(".onyx", context.temp_allocator);
-    rec.source_exists   = str.contains(files_js, tprintf("\"{}\"", rec.source_path));
+    rec.day                = day;
+    rec.source_path        = detect_source_path(day);
+    rec.input_path         = sdk.copy_str(tprintf("{}/input_day{}.txt", self.input_dir, day));
+    rec.test_p1_input_path = sdk.copy_str(tprintf("{}/test_input_day{}_part1.txt", self.input_dir, day));
+    rec.test_p2_input_path = sdk.copy_str(tprintf("{}/test_input_day{}_part2.txt", self.input_dir, day));
+    rec.test_p1_size       = -1;
+    rec.test_p2_size       = -1;
+    rec.real_size          = -1;
     self.days << rec;
+    refresh_file_flags(self);
     return &self.days[self.days.count - 1];
 }
 
@@ -342,15 +441,19 @@ load_state :: (self: &AocPlugin) -> bool {
             Array.clear(&self.days);
             for &sd in st.days {
                 rec: DayRecord;
-                rec.day             = sd.day;
-                rec.source_path     = sdk.copy_str(sd.source_path) if sd.source_path.count > 0 else detect_source_path(sd.day);
-                rec.input_path      = sdk.copy_str(sd.input_path)  if sd.input_path.count > 0  else sdk.copy_str(tprintf("{}/input_day{}.txt", self.input_dir, sd.day));
-                rec.test_input_path = sdk.copy_str(sd.test_input_path) if sd.test_input_path.count > 0 else sdk.copy_str(tprintf("{}/test_input_day{}.txt", self.input_dir, sd.day));
-                rec.test_p1         = .{ sdk.copy_str(sd.test_p1.should), sdk.copy_str(sd.test_p1.is), sd.test_p1.verified, sdk.copy_str(sd.test_p1.time) };
-                rec.test_p2         = .{ sdk.copy_str(sd.test_p2.should), sdk.copy_str(sd.test_p2.is), sd.test_p2.verified, sdk.copy_str(sd.test_p2.time) };
-                rec.real_p1         = .{ sdk.copy_str(sd.real_p1.should), sdk.copy_str(sd.real_p1.is), sd.real_p1.verified, sdk.copy_str(sd.real_p1.time) };
-                rec.real_p2         = .{ sdk.copy_str(sd.real_p2.should), sdk.copy_str(sd.real_p2.is), sd.real_p2.verified, sdk.copy_str(sd.real_p2.time) };
-                rec.last_error      = sdk.copy_str(sd.last_error);
+                rec.day                = sd.day;
+                rec.source_path        = sdk.copy_str(sd.source_path) if sd.source_path.count > 0 else detect_source_path(sd.day);
+                rec.input_path         = sdk.copy_str(sd.input_path)  if sd.input_path.count > 0  else sdk.copy_str(tprintf("{}/input_day{}.txt", self.input_dir, sd.day));
+                rec.test_p1_input_path = sdk.copy_str(sd.test_p1_input_path) if sd.test_p1_input_path.count > 0 else sdk.copy_str(tprintf("{}/test_input_day{}_part1.txt", self.input_dir, sd.day));
+                rec.test_p2_input_path = sdk.copy_str(sd.test_p2_input_path) if sd.test_p2_input_path.count > 0 else sdk.copy_str(tprintf("{}/test_input_day{}_part2.txt", self.input_dir, sd.day));
+                rec.test_p1_size       = -1;
+                rec.test_p2_size       = -1;
+                rec.real_size          = -1;
+                rec.test_p1            = .{ sdk.copy_str(sd.test_p1.should), sdk.copy_str(sd.test_p1.is), sd.test_p1.verified, sdk.copy_str(sd.test_p1.time) };
+                rec.test_p2            = .{ sdk.copy_str(sd.test_p2.should), sdk.copy_str(sd.test_p2.is), sd.test_p2.verified, sdk.copy_str(sd.test_p2.time) };
+                rec.real_p1            = .{ sdk.copy_str(sd.real_p1.should), sdk.copy_str(sd.real_p1.is), sd.real_p1.verified, sdk.copy_str(sd.real_p1.time) };
+                rec.real_p2            = .{ sdk.copy_str(sd.real_p2.should), sdk.copy_str(sd.real_p2.is), sd.real_p2.verified, sdk.copy_str(sd.real_p2.time) };
+                rec.last_error         = sdk.copy_str(sd.last_error);
                 set_edit_buf(rec.p1_buf, &rec.p1_len, rec.test_p1.should);
                 set_edit_buf(rec.p2_buf, &rec.p2_len, rec.test_p2.should);
                 self.days << rec;
@@ -400,9 +503,10 @@ save_state :: (self: &AocPlugin) {
         d := &self.days[i];
         Array.concat(&out, "        {\n");
         Array.concat(&out, tprintf("            \"day\": {},\n", d.day));
-        Array.concat(&out, "            \"source_path\": \"");     append_esc(&out, d.source_path);     Array.concat(&out, "\",\n");
-        Array.concat(&out, "            \"input_path\": \"");      append_esc(&out, d.input_path);      Array.concat(&out, "\",\n");
-        Array.concat(&out, "            \"test_input_path\": \""); append_esc(&out, d.test_input_path); Array.concat(&out, "\",\n");
+        Array.concat(&out, "            \"source_path\": \"");        append_esc(&out, d.source_path);        Array.concat(&out, "\",\n");
+        Array.concat(&out, "            \"input_path\": \"");         append_esc(&out, d.input_path);         Array.concat(&out, "\",\n");
+        Array.concat(&out, "            \"test_p1_input_path\": \""); append_esc(&out, d.test_p1_input_path); Array.concat(&out, "\",\n");
+        Array.concat(&out, "            \"test_p2_input_path\": \""); append_esc(&out, d.test_p2_input_path); Array.concat(&out, "\",\n");
         append_slot_json(&out, "test_p1", &d.test_p1, true);
         append_slot_json(&out, "test_p2", &d.test_p2, true);
         append_slot_json(&out, "real_p1", &d.real_p1, true);
@@ -772,6 +876,42 @@ draw_readonly_box :: (ctx: &abi.FrameContext, x, y, w, h: f32, val: str, scroll_
     }
 }
 
+#local
+render_input_paste_btn :: (
+    self: &AocPlugin,
+    ctx: &abi.FrameContext,
+    d: &DayRecord,
+    id: u32,
+    x, y, w, h: f32,
+    short_lbl: str,
+    path: str,
+    size_ptr: &i32,
+) {
+    sz := *size_ptr;
+    lbl := short_lbl if sz > 0 else tprintf("+ {}", short_lbl);
+    style := abi.ButtonFlags.Active if sz > 0 else abi.ButtonFlags.Ghost;
+    st := sdk.button(id, x, y, w, h, lbl, style);
+    if sdk.is_clicked(st) {
+        paste_clipboard_to_input(self, d, path, size_ptr);
+    }
+    if sdk.is_hovered(st) {
+        if sz > 0 {
+            sdk.tooltip(tprintf("Click: paste clipboard -> {} ({}) | Right-click: open", path, format_byte_size(sz)));
+        } elseif sz == 0 {
+            sdk.tooltip(tprintf("Click: paste clipboard -> {} (empty) | Right-click: open", path));
+        } else {
+            sdk.tooltip(tprintf("Click: paste clipboard -> {} (create)", path));
+        }
+        if (ctx.mouse_pressed & cast(u32) abi.MouseButton.Right) != 0 {
+            if sz >= 0 || sdk.workspace_file_exists(path) {
+                sdk.editor_open(path, 1, 1);
+            } else {
+                sdk.notify(.Warn, tprintf("{} does not exist yet — click to paste from clipboard", path));
+            }
+        }
+    }
+}
+
 @sdk.PluginRender
 render :: (self: &AocPlugin, window_id: u32, ctx: &abi.FrameContext) {
     poll_runner(self, ctx.delta_time);
@@ -795,7 +935,7 @@ render :: (self: &AocPlugin, window_id: u32, ctx: &abi.FrameContext) {
     // Compute total scrollable content height across all Day cards
     total_h: f32 = 8.0f;
     for &d in self.days {
-        card_h: f32 = 166.0f if d.last_error.count == 0 else 188.0f;
+        card_h: f32 = 200.0f if d.last_error.count == 0 else 222.0f;
         total_h += card_h + 10.0f;
     }
 
@@ -826,7 +966,7 @@ render :: (self: &AocPlugin, window_id: u32, ctx: &abi.FrameContext) {
 
         for i in 0 .. self.days.count {
             d := &self.days[i];
-            card_h: f32 = 166.0f if d.last_error.count == 0 else 188.0f;
+            card_h: f32 = 200.0f if d.last_error.count == 0 else 222.0f;
             is_active := d.day == self.active_day;
 
             border_col := sdk.theme_color(.BorderFocused) if is_active else sdk.theme_color(.Border);
@@ -964,9 +1104,19 @@ render :: (self: &AocPlugin, window_id: u32, ctx: &abi.FrameContext) {
                 }
             }
 
+            // Compact input bar below outcomes: one-click clipboard paste for Test P1, Test P2, Real
+            div2_y := ry2 + row_h + 6.0f;
+            sdk.draw_line(pad + 8.0f, div2_y, pad + cw - 8.0f, div2_y, 1.0f, sdk.theme_color(.Border));
+            iy := div2_y + 6.0f;
+            ih: f32 = 20.0f;
+            in_btn_w := (cw - 16.0f - gap * 2.0f) / 3.0f;
+            render_input_paste_btn(self, ctx, d, base_id + 8,  x_lbl,                           iy, in_btn_w, ih, "Test P1", d.test_p1_input_path, &d.test_p1_size);
+            render_input_paste_btn(self, ctx, d, base_id + 9,  x_lbl + in_btn_w + gap,          iy, in_btn_w, ih, "Test P2", d.test_p2_input_path, &d.test_p2_size);
+            render_input_paste_btn(self, ctx, d, base_id + 10, x_lbl + (in_btn_w + gap) * 2.0f, iy, in_btn_w, ih, "Real",    d.input_path,         &d.real_size);
+
             // Optional error line at bottom of card
             if d.last_error.count > 0 {
-                sdk.draw_text(x_lbl, ry2 + row_h + 5.0f, d.last_error, 11.0f, sdk.theme_color(.Error), .Mono);
+                sdk.draw_text(x_lbl, iy + ih + 6.0f, d.last_error, 11.0f, sdk.theme_color(.Error), .Mono);
             }
 
             cy += card_h + 10.0f;

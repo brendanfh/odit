@@ -208,16 +208,26 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
                 ret_i32(0);
             } else {
                 cp := raylib.GetClipboardText();
-                txt := "";
-                if cp.data != 0 {
+                if cp.data == 0 {
+                    ret_i32(0);
+                } else {
                     n := core.cptr.extract_str(cp, .[]);
-                    if n > 0 {
-                        tmp := make([] u8, cast(i32) n, context.temp_allocator);
+                    out_ptr := arg_u32(0);
+                    out_cap := arg_u32(1);
+                    if n <= 0 {
+                        ret_i32(0);
+                    } elseif out_ptr == 0 || out_cap == 0 {
+                        ret_i32(cast(i32) n);
+                    } elseif cast(u32) n > out_cap {
+                        ret_i32(cast(i32) abi.AbiError.BufferTooSmall);
+                    } else {
+                        tmp := make([] u8, cast(i32) n, context.allocator);
+                        defer delete(&tmp);
                         core.cptr.extract_str(cp, tmp);
-                        txt = str.{ tmp.data, tmp.count };
+                        txt := str.{ tmp.data, tmp.count };
+                        ret_i32(guest_write_out(handle, txt, out_ptr, out_cap));
                     }
                 }
-                ret_i32(guest_write_out(handle, txt, arg_u32(0), arg_u32(1)));
             }
         }
 
@@ -664,7 +674,8 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
 
         case 66 { // workspace_write_file(rel_ptr, rel_len, data_ptr, data_len) -> i32
             rel  := guest_read_str(handle, arg_u32(0), arg_u32(1));
-            data := guest_read_str(handle, arg_u32(2), arg_u32(3));
+            data := guest_read_str(handle, arg_u32(2), arg_u32(3), context.allocator);
+            defer if data.data != null && data.count > 0 do str.free(data);
             if full := sanitize_rel_path(rel); full {
                 fp := full->unwrap();
                 // Ensure parent directories exist (e.g. `.odit/aoc_state.json`)
