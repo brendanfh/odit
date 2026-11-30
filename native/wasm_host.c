@@ -1034,6 +1034,20 @@ ONYX_DEF(native_proc_spawn, (PTR, INT, PTR, INT, PTR, INT), (INT)) {
     }
 
     if (pid == 0) {
+        // Put child in its own process group so native_proc_kill terminates any sub-processes too.
+        setpgid(0, 0);
+
+        // Reset signal mask and default dispositions so signals blocked/ignored by
+        // GLFW/OpenGL/Wasmer/host (e.g. SIGTERM, SIGPIPE) are not inherited by children!
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGHUP,  SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+
         // Child process: keep stdin/stdout/stderr blocking!
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
@@ -1048,11 +1062,14 @@ ONYX_DEF(native_proc_spawn, (PTR, INT, PTR, INT, PTR, INT), (INT)) {
         _exit(127);
     }
 
-    // Parent process: close unused ends, set O_NONBLOCK on parent pipe ends
+    // Parent process: close unused ends, set O_NONBLOCK + FD_CLOEXEC on parent pipe ends
     // (child's stdin read end `in_pipe[0]` stays blocking so `onyx lsp` never sees EAGAIN!).
     close(in_pipe[0]);
     close(out_pipe[1]);
     close(err_pipe[1]);
+    fcntl(in_pipe[1],  F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(in_pipe[1],  F_SETFL, fcntl(in_pipe[1],  F_GETFL, 0) | O_NONBLOCK);
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
@@ -1146,9 +1163,25 @@ ONYX_DEF(native_proc_kill, (INT), (INT)) {
     if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
     if (p->stderr_fd >= 0) { close(p->stderr_fd); p->stderr_fd = -1; }
     if (p->state == 1 && p->pid > 0) {
-        kill(p->pid, SIGTERM);
         int status = 0;
-        waitpid(p->pid, &status, 0);
+        pid_t r = waitpid(p->pid, &status, WNOHANG);
+        if (r == 0) {
+            // Send SIGTERM to the child's process group and process
+            kill(-p->pid, SIGTERM);
+            kill(p->pid, SIGTERM);
+
+            // Brief bounded grace period (up to 100ms) before escalating to SIGKILL
+            for (int attempt = 0; attempt < 20; attempt++) {
+                r = waitpid(p->pid, &status, WNOHANG);
+                if (r != 0) break;
+                usleep(5000);
+            }
+            if (r == 0) {
+                kill(-p->pid, SIGKILL);
+                kill(p->pid, SIGKILL);
+                waitpid(p->pid, &status, 0);
+            }
+        }
         p->state = 4;
     }
     p->in_use = 0;
@@ -1198,6 +1231,7 @@ ONYX_DEF(native_dbg_server_start, (), (INT)) {
         return NULL;
     }
 
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
@@ -1227,6 +1261,7 @@ ONYX_DEF(native_dbg_server_accept, (), (INT)) {
     }
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    fcntl(cfd, F_SETFD, FD_CLOEXEC);
     int fl = fcntl(cfd, F_GETFL, 0);
     if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
     g_dbg_client_fd = cfd;

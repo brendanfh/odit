@@ -1003,15 +1003,11 @@ main :: (args: [] cstr) {
     raylib.SetTraceLogLevel(.WARNING);
     raylib.InitWindow(1440, 900, "Onyx Editor (odit) — Modular WASM IDE");
     raylib.SetWindowState(raylib.ConfigFlags.WINDOW_RESIZABLE | .VSYNC_HINT);
-    defer raylib.CloseWindow();
 
     raylib.SetTargetFPS(settings.g_settings.target_fps);
     raylib.SetExitKey(.NULL); // Allow Esc for modal Normal mode & Command Palette
 
     theme.theme_init(settings.g_settings.theme, settings.g_settings.font_path);
-    defer theme.theme_shutdown();
-    defer ui.ui_audio_shutdown();
-    defer editor.gif_cache_shutdown();
 
     // Paint an immediate first frame & pump GLFW/OS events so the window manager
     // never marks the window "Not Responding" during plugin/LSP startup.
@@ -1030,7 +1026,6 @@ main :: (args: [] cstr) {
     }
 
     lsp.lsp_init(&g_app.lsp_client);
-    defer lsp.lsp_shutdown(&g_app.lsp_client);
     lsp.lsp_start(&g_app.lsp_client);
     services.dbg_init();
 
@@ -1408,9 +1403,16 @@ main :: (args: [] cstr) {
         raylib.EndDrawing();
     }
 
-    // Cleanly shut down any active debug session & WASM plugins
-    services.dbg_command(.Stop, 0);
+    // Unload GPU/plugin resources and close the window first so the UI disappears immediately.
     while g_app.window_mgr.panes.count > 0 {
         close_plugin_window(g_app.window_mgr.panes[0].window_id);
     }
+    editor.gif_cache_shutdown();
+    theme.theme_shutdown();
+    raylib.CloseWindow();
+
+    // Cleanly shut down background debugger, LSP, and audio after window is gone.
+    services.dbg_command(.Stop, 0);
+    lsp.lsp_shutdown(&g_app.lsp_client);
+    ui.ui_audio_shutdown();
 }
