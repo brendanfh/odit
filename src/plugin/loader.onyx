@@ -58,7 +58,7 @@ host_last_error :: (allocator := context.temp_allocator) -> str {
 plugin_runtime_init :: () -> bool {
     ok := wasm_host_init(&g_host_scratch[0]);
     if ok == 0 {
-        printf("[odit] Failed to initialize Wasmer plugin host: {}\n", host_last_error());
+        printf("[odit] Failed to initialize libonyx plugin host: {}\n", host_last_error());
         return false;
     }
     return true;

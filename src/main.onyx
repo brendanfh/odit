@@ -1195,7 +1195,7 @@ main :: (args: [] cstr) {
             if br_p.count > 0 do g_app.startup_queue << str.copy(br_p);
         }
     } else {
-        wm.wm_notify(&g_app.window_mgr, 3, "WASM runtime failed to initialize (check libwasmer.so)");
+        wm.wm_notify(&g_app.window_mgr, 3, "WASM runtime failed to initialize (check libonyx)");
     }
 
     // Present the first frame, then only when input, animation, or a 4 Hz plugin tick asks.

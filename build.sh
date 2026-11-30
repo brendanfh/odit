@@ -8,11 +8,18 @@ CMD="${1:-all}"
 
 build_native() {
     mkdir -p bin
-    echo "Building native Wasmer bridge -> bin/odit_wasm_host.so"
+    echo "Building native libonyx bridge -> bin/odit_wasm_host.so"
     gcc -O2 -fPIC -shared -Wall -Wno-missing-braces -Wno-unused-parameter \
         -I"$ONYX_PATH/include" native/wasm_host.c -o bin/odit_wasm_host.so -ldl
+    # Onyx loads .dylib on Darwin. The bridge is the same Mach-O either way.
+    if [[ "$(uname)" == Darwin ]]; then
+        cp -f bin/odit_wasm_host.so bin/odit_wasm_host.dylib
+    fi
     if [[ -f "$ONYX_PATH/lib/odit_wasm_host.so" ]]; then
         cp -f bin/odit_wasm_host.so "$ONYX_PATH/lib/odit_wasm_host.so"
+    fi
+    if [[ -f "$ONYX_PATH/lib/odit_wasm_host.dylib" ]]; then
+        cp -f bin/odit_wasm_host.dylib "$ONYX_PATH/lib/odit_wasm_host.dylib"
     fi
 }
 
@@ -75,7 +82,7 @@ case "$CMD" in
         ODIT_HOME="${ODIT_HOME:-$HOME/.local/share/odit}"
         BIN_DIR="$HOME/.local/bin"
         mkdir -p "$ONYX_PATH/lib" "$ODIT_HOME/plugins" "$BIN_DIR"
-        cp -f bin/libwasmer.so bin/odit_wasm_host.dylib bin/onyx_raylib.dylib "$ONYX_PATH/lib/"
+        cp -f bin/odit_wasm_host.dylib bin/onyx_raylib.dylib "$ONYX_PATH/lib/"
         cp -f build/odit.wasm "$ODIT_HOME/odit.wasm"
         cp -f build/odit "$ODIT_HOME/odit"
         cp -f build/plugins/*.wasm "$ODIT_HOME/plugins/"

@@ -7,7 +7,7 @@ This document summarizes the implemented subsystems of **Onyx Editor (`odit`)** 
 ## Core Host, Plugin ABI & Editor
 
 - [x] Shared Host/Plugin ABI v1.0.0 (`abi/abi.onyx`), verified in both `-r onyx` and `-r custom` modes.
-- [x] `dlopen`-isolated Wasmer C bridge (`native/wasm_host.c` → `bin/odit_wasm_host.so`).
+- [x] `dlopen`-isolated libonyx bridge (`native/wasm_host.c` → `bin/odit_wasm_host.so`).
 - [x] Guest plugin SDK (`sdk/plugin_sdk.onyx`) with zero OS/WASI imports.
 - [x] Raylib dark theme, monospace TTF loader, and immediate UI renderer (`src/theme.onyx`, `src/ui/renderer.onyx`).
 - [x] Dockable/tiled window manager with draggable splitter, focus borders, close buttons, status bar, and toast notifications (`src/wm/layout.onyx`).
@@ -84,9 +84,9 @@ This document summarizes the implemented subsystems of **Onyx Editor (`odit`)** 
 
 Keep these in mind when extending the codebase:
 1. **Onyx 2611 + `pkg-raylib` 0.0.8**: `lib/github.com/onyx-lang/pkg-raylib/build.onyx` used deprecated `string.concat`. Replaced with `str.concat` (automated in `nu build.nu sync-raylib`).
-2. **Toolchain Discovery**: `onyx` is resolved via `$ONYX_PATH/bin/onyx` (defaulting to `~/.onyx/bin/onyx`), `libwasmer.so` via `$WASMER_DIR/lib` / `~/.wasmer/lib` / system library paths, and `wasm2wat` via `$WASM2WAT`, `./tools/wasm2wat`, `$ODIT_HOME/tools/wasm2wat`, `~/.local/bin/wasm2wat`, or `PATH`. Both `build.nu` and `build.sh` configure `ONYX_PATH` automatically.
+2. **Toolchain Discovery**: `onyx` is resolved via `$ONYX_PATH/bin/onyx` (defaulting to `~/.onyx/bin/onyx`), `libonyx` via `$ONYX_PATH/lib`, the executable's `../lib`, `~/.onyx/lib`, or the default linker path, and `wasm2wat` via `$WASM2WAT`, `./tools/wasm2wat`, `$ODIT_HOME/tools/wasm2wat`, `~/.local/bin/wasm2wat`, or `PATH`. Both `build.nu` and `build.sh` configure `ONYX_PATH` automatically.
 3. **WASM Plugin Target & Type Info**: Plugins compile with `onyx build -r js --wasm-mvp` (the only built-in zero-WASI Onyx runtime with `Supports_Type_Info :: true`, enabling `@sdk.Plugin` / `@sdk.Plugin*` reflection tags, `core.conv.format`, and `core.encoding.json`). `build.nu` and `build.sh` delete the unused `.wasm.js` glue file immediately after compiling. `native/wasm_host.c` also still supports legacy `-r custom -DComponent_Build` modules (`"cm32p2_memory"`).
-4. **Wasmer C API Callback Result Kind**: Wasmer requires host callbacks (`wasm_func_callback_with_env_t`) to explicitly assign `results->data[0].kind = env->ret_kind` before returning. Handled automatically in `native/wasm_host.c`.
+4. **WASM C API Callback Result Kind**: The runtime requires host callbacks (`wasm_func_callback_with_env_t`) to explicitly assign `results->data[0].kind = env->ret_kind` before returning. Handled automatically in `native/wasm_host.c`.
 5. **Onyx 2611 Syntax & Stdlib Notes**:
    - `#flags` precedes the backing type: `enum #flags (u32) { ... }`.
    - `#export` syntax is `#export "sym_name" local_proc_name`.
@@ -96,4 +96,4 @@ Keep these in mind when extending the codebase:
    - `core.tprintf` uses a fixed 8,196-byte stack buffer; build arbitrarily large payloads (like LSP `didOpen`/`didChange`) with `dyn_str` + `Array.concat`.
    - `os.Process.spawn(..., non_blocking_io = true)` sets `O_NONBLOCK` on the child's stdin fd too, causing `onyx lsp` to see `EAGAIN` and exit. Use `native_proc_spawn` in `native/wasm_host.c` for all interactive/async child processes.
    - **Avoid `cast(T) X if cond else 0` inline ternaries**: In Onyx 2611, `cast(u32) Enum.Val if cond else 0` can evaluate to `0` when combined with bitwise `|`; use explicit `if cond do mask |= cast(u32) Enum.Val;` statements instead.
-   - **Never call `str.free` on empty/static strings in WASM plugins**: Calling `raw_free(null)` reads `0xFFFFFFF8` and triggers a Wasmer out-of-bounds trap. Always use `sdk.free_str` and `sdk.copy_str`.
+   - **Never call `str.free` on empty/static strings in WASM plugins**: Calling `raw_free(null)` reads `0xFFFFFFF8` and traps. Always use `sdk.free_str` and `sdk.copy_str`.

@@ -30,7 +30,7 @@
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Core Host & Editor** | Native Onyx + Raylib host, draggable/dockable/floating window manager, `Ctrl+P` Command Palette, `Ctrl+O` Fuzzy File Finder, Settings (`Ctrl+,`) with plugin-registered settings, Onyx code editor with **Normal / Vim / Helix** motions, undo/redo, selection & copy/cut/paste, Wasmer `.wasm` plugin loader, Host ABI v1.0, declarative `@sdk.Plugin` SDK (UI, textures, audio, settings) |
+| **Core Host & Editor** | Native Onyx + Raylib host, draggable/dockable/floating window manager, `Ctrl+P` Command Palette, `Ctrl+O` Fuzzy File Finder, Settings (`Ctrl+,`) with plugin-registered settings, Onyx code editor with **Normal / Vim / Helix** motions, undo/redo, selection & copy/cut/paste, libonyx `.wasm` plugin loader, Host ABI v1.0, declarative `@sdk.Plugin` SDK (UI, textures, audio, settings) |
 | **Onyx LSP** | Non-blocking JSON-RPC client (`onyx lsp`): diagnostics, hover (`K`), go-to-definition (`F12`/`gd`), completion (`Ctrl+Space`), `ast_get_*` Host ABI |
 | **Core Plugins** | **File Explorer**, **Build & Run** (`odit-build.json`, flags drawer, extra `compiler_args`, clickable errors, interactive `stdin`), **WASM Inspector** (`.wat`), **Onyx Docs & Core Browser** |
 | **Debugging & Domain Plugins** | **Live Side-by-Side Onyx/WASM Debugger** (`F5`/`F9`/`F10`/`F11`, custom run command, live value inspection), **HTTP Routes Viewer** (`http-server`), **Postgres-ORM Schema Viewer** (`postgres-orm`), **Advent of Code Runner** |
@@ -46,9 +46,9 @@ ODIT contains no hardcoded user paths and discovers external tools automatically
 1. **Onyx Toolchain** (`onyx`, tested on `2611`):
    - Install from [onyxlang.io](https://onyxlang.io) (`curl https://get.onyxlang.io -sSfL | sh`).
    - Searched at `$ONYX_PATH/bin/onyx` (defaults to `~/.onyx/bin/onyx`).
-2. **Wasmer C Library (`libwasmer.so`)** (loaded dynamically via `dlopen` to sandbox `.wasm` plugins):
-   - Install from [wasmer.io](https://wasmer.io) (`curl https://get.wasmer.io -sSfL | sh`).
-   - Searched at `$WASMER_DIR/lib/libwasmer.so`, `~/.wasmer/lib/libwasmer.so`, `/usr/local/lib/libwasmer.so`, `/usr/lib/libwasmer.so`, or system `LD_LIBRARY_PATH`.
+2. **Onyx runtime (`libonyx.dylib` / `libonyx.so`)** (loaded dynamically via `dlopen` to sandbox `.wasm` plugins):
+   - Installed with the Onyx toolchain at `$ONYX_PATH/lib` (defaults to `~/.onyx/lib`). This must be an ovmwasm build of Onyx.
+   - Also searched beside the running executable (`../lib`) and as a bare soname on the dynamic linker path.
 3. **WABT (`wasm2wat`)** *(required for WASM Inspector & Live Debugger `.wat` disassembly)*:
    - Install via your package manager (`sudo apt install wabt`, `brew install wabt`, `sudo pacman -S wabt`) **or** place the `wasm2wat` binary into `./tools/wasm2wat`, `~/.local/share/odit/tools/wasm2wat`, `~/.local/bin/wasm2wat`, or point `$WASM2WAT=/path/to/wasm2wat`.
 4. **C Compiler (`gcc` or `clang`)** — used to compile `bin/odit_wasm_host.so` and `bin/onyx_raylib.so`.
@@ -57,7 +57,7 @@ ODIT contains no hardcoded user paths and discovers external tools automatically
 ### Build, Test & Run (Nushell)
 ```nu
 nu build.nu sync-raylib  # First-time setup: syncs packages & patches pkg-raylib for Onyx 2611
-nu build.nu              # Build native Wasmer bridge, all WASM plugins, and host
+nu build.nu              # Build native plugin bridge, all WASM plugins, and host
 nu build.nu unit         # Run onyx_testing_framework unit suite (tests/odit_test.onyx)
 nu build.nu test         # Run unit tests + headless WASM plugin ABI & LSP self-test
 nu build.nu run          # Launch Onyx Editor in this repo
@@ -146,7 +146,7 @@ Supports **Normal** (`HX NOR`), **Insert** (`HX INS`), and **Select / Extend** (
 odit/
 ├── abi/abi.onyx                  # Single source of truth: Host <-> WASM Plugin ABI v1.0.0
 ├── sdk/plugin_sdk.onyx           # Guest SDK for writing zero-WASI Onyx WASM plugins
-├── native/wasm_host.c            # C Wasmer bridge & POSIX process manager -> bin/odit_wasm_host.so
+├── native/wasm_host.c            # C libonyx bridge & POSIX process manager -> bin/odit_wasm_host.so
 ├── src/
 │   ├── main.onyx                 # Native host entrypoint, CLI, event loop, plugin lifecycle, --self-test
 │   ├── settings.onyx             # Persistent settings (`odit.json` / `~/.config/odit/odit.json`)
@@ -190,10 +190,10 @@ odit/
 ├── tests/
 │   └── odit_test.onyx            # Unit test suite powered by `onyx_testing_framework`
 ├── docs/
-│   ├── architecture.md           # Host, Wasmer isolation, WM, LSP & Editor internals
+│   ├── architecture.md           # Host, libonyx isolation, WM, LSP & Editor internals
 │   ├── debugging.md              # Quick-start guide for the Live Onyx <-> WASM Debugger
 │   ├── plugin-abi.md             # Complete ABI v1.0 opcode reference & plugin authoring guide
-│   └── roadmap.md                # Feature overview & Onyx 2611 / Wasmer engineering notes
+│   └── roadmap.md                # Feature overview & Onyx 2611 engineering notes
 ├── build.nu                      # Nushell build/test/run/install script
 └── build.sh                      # Bash build/test/run/install script
 ```
@@ -202,7 +202,7 @@ odit/
 
 ## Documentation
 
-- **[`docs/architecture.md`](docs/architecture.md)** — How the native Onyx host, `dlopen`-isolated Wasmer C bridge, draggable window manager, Onyx LSP client, UI renderer, and code editor fit together.
+- **[`docs/architecture.md`](docs/architecture.md)** — How the native Onyx host, `dlopen`-isolated libonyx bridge, draggable window manager, Onyx LSP client, UI renderer, and code editor fit together.
 - **[`docs/debugging.md`](docs/debugging.md)** — How to get started with breakpoints, Onyx line stepping, and `.wat` instruction stepping in the Live Debugger.
 - **[`docs/plugin-abi.md`](docs/plugin-abi.md)** — Complete ABI v1.0 contract (`abi/abi.onyx`), opcode map, memory safety guidelines, and a quickstart template for authoring your own `.wasm` plugin.
-- **[`docs/roadmap.md`](docs/roadmap.md)** — Implemented feature overview and Onyx 2611 / Wasmer engineering notes.
+- **[`docs/roadmap.md`](docs/roadmap.md)** — Implemented feature overview and Onyx 2611 engineering notes.

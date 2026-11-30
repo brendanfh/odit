@@ -26,14 +26,14 @@ This document explains how **Onyx Editor (`odit`)** runs native Onyx + Raylib on
                                      │ Onyx C Library FFI (`onyx_library.h`)
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│             Native C Wasmer Bridge (`bin/odit_wasm_host.so`)            │
+│             Native C Plugin Bridge (`bin/odit_wasm_host.so`)            │
 │                 Built from `native/wasm_host.c`                         │
-│  - Loads `libwasmer.so` via `dlopen(..., RTLD_LOCAL)`                   │
+│  - Loads `libonyx` via `dlopen(..., RTLD_LOCAL)`                        │
 │  - Compiles & instantiates plugin `.wasm` modules                       │
 │  - Binds all `"odit_host"` imports to one generic trampoline            │
 │  - Bounds-checks every guest linear memory read/write                   │
 └────────────────────────────────────┬────────────────────────────────────┘
-                                     │ Isolated Wasmer Store + Linear Memory
+                                     │ Second OVMwasm copy, one store per plugin
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │        Sandboxed WASM Plugins (`build/plugins/*.wasm`)                  │
@@ -46,20 +46,21 @@ This document explains how **Onyx Editor (`odit`)** runs native Onyx + Raylib on
 
 ## Key Architectural Decisions
 
-### 1. Why `dlopen(RTLD_LOCAL)` for `libwasmer.so`?
-The native Onyx host itself runs inside Onyx's **OVMwasm** runtime, which exports standard WebAssembly C API symbols (`wasm_engine_new`, `wasm_store_new`, `wasm_func_call`, etc.). Linking `odit_wasm_host.so` directly with `-lwasmer` on Linux would cause ELF global symbol interposition where Wasmer calls resolve to OVMwasm symbols and crash.
+### 1. Why `dlopen(RTLD_LOCAL)` for `libonyx`?
+The native Onyx host itself runs inside Onyx's **OVMwasm** runtime, which exports standard WebAssembly C API symbols (`wasm_engine_new`, `wasm_store_new`, `wasm_func_call`, etc.). Linking `odit_wasm_host.so` directly with `-lonyx` would bind those calls to the host VM. Plugins need a second copy of the runtime so each store has its own linear memory.
 
-Loading `~/.wasmer/lib/libwasmer.so` via `dlopen(path, RTLD_NOW | RTLD_LOCAL)` and resolving function pointers with `dlsym` completely isolates the plugin runtime from the host runtime. Lookup order in `native/wasm_host.c`:
-1. `$WASMER_DIR/lib/libwasmer.so`
-2. `$HOME/.wasmer/lib/libwasmer.so`
-3. `libwasmer.so` (standard dynamic linker search paths)
+Loading `libonyx.dylib` (macOS) or `libonyx.so` (Linux) via `dlopen(path, RTLD_NOW | RTLD_LOCAL)` and resolving function pointers with `dlsym` keeps that copy off the process global symbol table. Lookup order in `native/wasm_host.c`:
+1. `$ONYX_PATH/lib/libonyx.{dylib,so}`
+2. `../lib` beside the running executable
+3. `$HOME/.onyx/lib/libonyx.{dylib,so}`
+4. `libonyx.{dylib,so}` on the default dynamic linker path
 
 ### 2. Single Generic Trampoline + Host Dispatch Table
 Rather than writing 50 repetitive C wrapper functions in `native/wasm_host.c`, every `"odit_host"` import maps to an integer `opcode` in `g_host_ops[]` and shares `host_import_trampoline`:
 1. Packs up to 12 WASM parameters (`i32`/`u32`/`f32`/`i64`/`f64`) into a fixed scratch buffer (`g_host_scratch: [13] u64`) inside the Onyx host's linear memory.
 2. Invokes the Onyx host's exported `#export "__odit_host_dispatch"` via `runtime->wasm_func_call`.
 3. Re-fetches `ONYX_PTR(g_host_scratch_offset)` after the call (protecting against host `memory.grow` relocation!).
-4. Sets `results->data[0].kind = env->ret_kind` (required by Wasmer's C API) and writes `scratch[12]` back to the plugin.
+4. Sets `results->data[0].kind = env->ret_kind` (required by the WASM C API) and writes `scratch[12]` back to the plugin.
 
 Adding a new ABI call requires only:
 1. Declaring it in `abi/abi.onyx` (`#foreign "odit_host"`).

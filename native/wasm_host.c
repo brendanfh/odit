@@ -1,9 +1,10 @@
 // =============================================================================
-// Onyx Editor ("odit") — Native Wasmer Plugin Host Bridge (bin/odit_wasm_host.so)
+// Onyx Editor ("odit") — Native libonyx Plugin Host Bridge (bin/odit_wasm_host.so)
 // =============================================================================
 //
-// Uses dlopen(RTLD_LOCAL) to load libwasmer.so so Wasmer's C API symbols never
-// collide with Onyx's own embedded OVMwasm runtime symbols.
+// Uses dlopen(RTLD_LOCAL) to load libonyx.so / libonyx.dylib so that copy's
+// wasm_* symbols never collide with the OVMwasm runtime already in the onyx
+// process. The plugin engine is a second copy of Onyx's runtime.
 //
 // Exposes plugin lifecycle & guest linear memory helpers to the Onyx host, and
 // routes every `odit_host.*` import from loaded `.wasm` plugins back into the
@@ -15,6 +16,10 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -27,7 +32,7 @@
 #include <unistd.h>
 
 // -----------------------------------------------------------------------------
-// Dynamically Loaded Wasmer C API Function Pointers
+// Dynamically Loaded WASM C API Function Pointers
 // -----------------------------------------------------------------------------
 
 typedef struct {
@@ -80,9 +85,9 @@ typedef struct {
 
     void             (*trap_message)(const wasm_trap_t*, wasm_message_t*);
     void             (*trap_delete)(wasm_trap_t*);
-} WasmerApi;
+} WasmApi;
 
-static WasmerApi g_wasmer = {0};
+static WasmApi g_wasmer = {0};
 static wasm_engine_t *g_engine = NULL;
 static int g_initialized = 0;
 
@@ -106,40 +111,77 @@ static void set_error(const char *msg) {
 #define LOAD_SYM(field, sym_name) do { \
     *(void**)(&g_wasmer.field) = dlsym(g_wasmer.dl, sym_name); \
     if (!g_wasmer.field) { \
-        snprintf(g_last_error, sizeof(g_last_error), "Missing libwasmer symbol: %s", sym_name); \
+        snprintf(g_last_error, sizeof(g_last_error), "Missing libonyx symbol: %s", sym_name); \
         return 0; \
     } \
 } while (0)
+
+#if defined(__APPLE__)
+#define ODIT_ONYX_LIB "libonyx.dylib"
+#else
+#define ODIT_ONYX_LIB "libonyx.so"
+#endif
+
+// Parent of the running executable, then lib/ODIT_ONYX_LIB.
+// onyx lives in bin/, and libonyx is installed beside it in lib/.
+static int exe_sibling_lib(char *out, size_t out_sz) {
+    char resolved[PATH_MAX];
+#if defined(__APPLE__)
+    char exe[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) return 0;
+    if (!realpath(exe, resolved)) return 0;
+#elif defined(__linux__)
+    ssize_t nread = readlink("/proc/self/exe", resolved, sizeof(resolved) - 1);
+    if (nread <= 0) return 0;
+    resolved[nread] = '\0';
+#else
+    (void)out;
+    (void)out_sz;
+    (void)resolved;
+    return 0;
+#endif
+    char *slash = strrchr(resolved, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    slash = strrchr(resolved, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    snprintf(out, out_sz, "%s/lib/" ODIT_ONYX_LIB, resolved);
+    return 1;
+}
 
 static int init_wasmer(void) {
     if (g_initialized) return 1;
     signal(SIGPIPE, SIG_IGN);
 
-    const char *candidates[5];
-    char buf1[512] = {0};
-    char buf2[512] = {0};
+    const char *candidates[6];
+    char buf_onyx[PATH_MAX] = {0};
+    char buf_exe[PATH_MAX] = {0};
+    char buf_home[PATH_MAX] = {0};
     int n = 0;
 
-    const char *wasmer_dir = getenv("WASMER_DIR");
-    if (wasmer_dir && wasmer_dir[0]) {
-        snprintf(buf1, sizeof(buf1), "%s/lib/libwasmer.so", wasmer_dir);
-        candidates[n++] = buf1;
+    const char *onyx_path = getenv("ONYX_PATH");
+    if (onyx_path && onyx_path[0]) {
+        snprintf(buf_onyx, sizeof(buf_onyx), "%s/lib/" ODIT_ONYX_LIB, onyx_path);
+        candidates[n++] = buf_onyx;
+    }
+    if (exe_sibling_lib(buf_exe, sizeof(buf_exe))) {
+        candidates[n++] = buf_exe;
     }
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        snprintf(buf2, sizeof(buf2), "%s/.wasmer/lib/libwasmer.so", home);
-        candidates[n++] = buf2;
+        snprintf(buf_home, sizeof(buf_home), "%s/.onyx/lib/" ODIT_ONYX_LIB, home);
+        candidates[n++] = buf_home;
     }
-    candidates[n++] = "libwasmer.so";
-    candidates[n++] = "/usr/local/lib/libwasmer.so";
-    candidates[n++] = "/usr/lib/libwasmer.so";
+    candidates[n++] = ODIT_ONYX_LIB;
 
     for (int i = 0; i < n; i++) {
         g_wasmer.dl = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
         if (g_wasmer.dl) break;
     }
     if (!g_wasmer.dl) {
-        snprintf(g_last_error, sizeof(g_last_error), "Could not dlopen libwasmer.so: %s", dlerror());
+        snprintf(g_last_error, sizeof(g_last_error), "Could not dlopen " ODIT_ONYX_LIB ": %s", dlerror());
         return 0;
     }
 

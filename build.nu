@@ -22,15 +22,23 @@ def onyx-bin []: nothing -> string {
     (onyx-path) | path join "bin" "onyx"
 }
 
-# Build the native C Wasmer bridge (`bin/odit_wasm_host.so`)
+# Build the native C libonyx bridge (`bin/odit_wasm_host.so`)
 export def "main native" [] {
     mkdir bin
     let inc = ((onyx-path) | path join "include")
-    print "Building native Wasmer bridge -> bin/odit_wasm_host.so"
+    print "Building native libonyx bridge -> bin/odit_wasm_host.so"
     ^gcc -O2 -fPIC -shared -Wall -Wno-missing-braces -Wno-unused-parameter $"-I($inc)" native/wasm_host.c -o bin/odit_wasm_host.so -ldl
+    # Onyx loads .dylib on Darwin. The bridge is the same Mach-O either way.
+    if ((^uname | str trim) == "Darwin") {
+        cp -f bin/odit_wasm_host.so bin/odit_wasm_host.dylib
+    }
     let installed_so = ((onyx-path) | path join "lib" "odit_wasm_host.so")
     if ($installed_so | path exists) {
         cp -f bin/odit_wasm_host.so $installed_so
+    }
+    let installed_dylib = ((onyx-path) | path join "lib" "odit_wasm_host.dylib")
+    if ($installed_dylib | path exists) {
+        cp -f bin/odit_wasm_host.dylib $installed_dylib
     }
 }
 
