@@ -24,7 +24,7 @@ Settings :: struct {
     font_path:              str;  // optional custom .ttf path (empty = auto-detect)
 
     // Appearance
-    theme:                  str;  // "mocha" | "tokyo_night" | "gruvbox" | "light"
+    theme:                  str;  // "mocha" | "tokyo_night" | "gruvbox" | "light" | "jblow_nostalgia"
 
     // Editor Behavior
     tab_size:               i32;  // spaces per Tab (2, 4, or 8; default 4)
@@ -353,6 +353,7 @@ settings_cycle_theme :: () -> str {
     if str.equal(g_settings.theme, "mocha")            do next = "tokyo_night";
     elseif str.equal(g_settings.theme, "tokyo_night")  do next = "gruvbox";
     elseif str.equal(g_settings.theme, "gruvbox")      do next = "light";
+    elseif str.equal(g_settings.theme, "light")        do next = "jblow_nostalgia";
     else                                               do next = "mocha";
     g_settings.theme = str.copy(next);
     return g_settings.theme;

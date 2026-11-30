@@ -11,7 +11,7 @@ package odit.ui
 //     Onyx LSP `documentSymbol` entries (procedures, structs, enums, unions,
 //     globals, macros) with instant jump-to-definition.
 
-use core { package, Array }
+use core { package, memory }
 use raylib
 use odit.abi
 use odit.theme
@@ -64,10 +64,12 @@ find_init :: (f: &FindOverlay) {
 }
 
 find_open :: (f: &FindOverlay, mode: FindMode) {
-    f.open     = true;
-    f.mode     = mode;
-    f.selected = 0;
-    f.dirty    = true;
+    f.open      = true;
+    f.mode      = mode;
+    f.selected  = 0;
+    f.dirty     = true;
+    f.query_len = 0;
+    memory.set(&f.query_buf, 0, sizeof typeof f.query_buf)
     // Drain queued char presses so `f`/`t` doesn't leak into input
     while raylib.GetCharPressed() > 0 {}
 }

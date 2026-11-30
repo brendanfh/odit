@@ -16,14 +16,6 @@ build_native() {
     fi
 }
 
-sync_raylib() {
-    local bf="lib/github.com/onyx-lang/pkg-raylib/build.onyx"
-    if [[ -f "$bf" ]]; then
-        sed -i 's/string\.concat/str.concat/g' "$bf"
-    fi
-    onyx pkg sync
-}
-
 build_plugins() {
     mkdir -p build/plugins
     for dir in plugins/*/; do
@@ -41,10 +33,11 @@ build_plugins() {
 build_host() {
     mkdir -p build
     if [[ ! -f "bin/onyx_raylib.so" ]]; then
-        sync_raylib
+        onyx sync
     fi
     echo "Building odit host -> build/odit.wasm"
     onyx build -o build/odit.wasm src/main.onyx
+    onyx build-exe -o build/odit src/main.onyx
 }
 
 case "$CMD" in
@@ -82,15 +75,18 @@ case "$CMD" in
         ODIT_HOME="${ODIT_HOME:-$HOME/.local/share/odit}"
         BIN_DIR="$HOME/.local/bin"
         mkdir -p "$ONYX_PATH/lib" "$ODIT_HOME/plugins" "$BIN_DIR"
-        cp -f bin/odit_wasm_host.so bin/onyx_raylib.so "$ONYX_PATH/lib/"
+        cp -f bin/libwasmer.so bin/odit_wasm_host.dylib bin/onyx_raylib.dylib "$ONYX_PATH/lib/"
         cp -f build/odit.wasm "$ODIT_HOME/odit.wasm"
+        cp -f build/odit "$ODIT_HOME/odit"
         cp -f build/plugins/*.wasm "$ODIT_HOME/plugins/"
         cat > "$BIN_DIR/odit" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 export ONYX_PATH="${ONYX_PATH:-$HOME/.onyx}"
 export ODIT_HOME="${ODIT_HOME:-$HOME/.local/share/odit}"
-exec "$ONYX_PATH/bin/onyx" run "$ODIT_HOME/odit.wasm" -- "$@"
+export DYLD_LIBRARY_PATH="${ONYX_PATH:-$HOME/.onyx}/lib"
+# exec "$ONYX_PATH/bin/onyx" run --jit "$ODIT_HOME/odit.wasm" -- "$@"
+exec "$ODIT_HOME/odit" "$@"
 EOF
         chmod +x "$BIN_DIR/odit"
         echo "Installed! Run 'odit' from any project directory (ensure $BIN_DIR is on PATH)."

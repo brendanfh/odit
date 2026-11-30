@@ -39,8 +39,8 @@ rgba_to_rl :: (c: u32) -> raylib.Color {
 }
 
 theme_apply_preset :: (preset_name: str) {
-    if str.equal(preset_name, "tokyo_night") {
-        g_theme.name = "tokyo_night";
+    if str.equal(preset_name, "mocha") {
+        g_theme.name = "mocha";
         g_theme.colors[cast(u32) abi.ThemeColor.BgBase]        = 0x1A1B26FF;
         g_theme.colors[cast(u32) abi.ThemeColor.BgPanel]       = 0x16161EFF;
         g_theme.colors[cast(u32) abi.ThemeColor.BgHeader]      = 0x1F2335FF;
@@ -135,6 +135,40 @@ theme_apply_preset :: (preset_name: str) {
         return;
     }
 
+    // jblow-nostalgia: warm gray canvas, tan text, yellow comments, blue selection.
+    // Mapped from ~/.config/nvim/colors/jblow-nostalgia.lua.
+    if str.equal(preset_name, "jblow_nostalgia") {
+        g_theme.name = "jblow_nostalgia";
+        g_theme.colors[cast(u32) abi.ThemeColor.BgBase]        = 0x292929FF; // bg
+        g_theme.colors[cast(u32) abi.ThemeColor.BgPanel]       = 0x242424FF; // bg_deep
+        g_theme.colors[cast(u32) abi.ThemeColor.BgHeader]      = 0x3C342EFF; // bg_line (cursor line)
+        g_theme.colors[cast(u32) abi.ThemeColor.BgSurface]     = 0x33302CFF; // bg_raised
+        g_theme.colors[cast(u32) abi.ThemeColor.BgHover]       = 0x3E3832FF; // bg_hover
+        g_theme.colors[cast(u32) abi.ThemeColor.BgSelection]   = 0x0000FFFF; // selection
+        g_theme.colors[cast(u32) abi.ThemeColor.Border]        = 0x3A3530FF; // border
+        g_theme.colors[cast(u32) abi.ThemeColor.BorderFocused] = 0xFFFFFFFF; // cursor / keyword white
+        g_theme.colors[cast(u32) abi.ThemeColor.TextPrimary]   = 0xD3B58DFF; // fg
+        g_theme.colors[cast(u32) abi.ThemeColor.TextSecondary] = 0x9A8A74FF; // fg_muted
+        g_theme.colors[cast(u32) abi.ThemeColor.TextDisabled]  = 0x126367FF; // line_nr
+        g_theme.colors[cast(u32) abi.ThemeColor.Accent]        = 0xD6D600FF; // comment yellow
+        g_theme.colors[cast(u32) abi.ThemeColor.Success]       = 0x98FB98FF; // type / added
+        g_theme.colors[cast(u32) abi.ThemeColor.Warning]       = 0xE4D97DFF; // warning
+        g_theme.colors[cast(u32) abi.ThemeColor.Error]         = 0xFF0000FF; // error
+        g_theme.colors[cast(u32) abi.ThemeColor.Info]          = 0x7FEFD1FF; // mint
+
+        g_theme.syn_default   = 0xD3B58DFF; // fg
+        g_theme.syn_keyword   = 0xFFFFFFFF; // keyword / statement
+        g_theme.syn_directive = 0xE67D74FF; // macro
+        g_theme.syn_type      = 0x98FB98FF; // type
+        g_theme.syn_string    = 0xBEBEBEFF; // string
+        g_theme.syn_number    = 0xD699B5FF; // number
+        g_theme.syn_comment   = 0xD6D600FF; // comment
+        g_theme.syn_operator  = 0xD3B58DFF; // operator
+        g_theme.syn_func      = 0xFFFFFFFF; // function
+        g_theme.syn_tag       = 0xE67D74FF; // @attribute / macro
+        return;
+    }
+
     // Default: Catppuccin Mocha
     g_theme.name = "mocha";
     g_theme.colors[cast(u32) abi.ThemeColor.BgBase]        = 0x11111BFF;
@@ -189,10 +223,11 @@ theme_load_font :: (custom_font_path: str = "") {
 
     // Fallback to bundled or system monospace fonts (rasterized at 48px for sharp scaling)
     font_candidates := .[
-        "assets/fonts/JetBrainsMono-Regular.ttf\0",
-        "assets/fonts/NotoSansMono-Regular.ttf\0",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf\0",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\0",
+        "assets/fonts/JetBrainsMono-Regular.ttf",
+        "/Users/brendan/Library/Fonts/JetBrainsMono-Regular.ttf",
+        "assets/fonts/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ];
 
     for path in font_candidates {

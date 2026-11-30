@@ -1298,7 +1298,7 @@ main :: (args: [] cstr) {
             close_find();
             if g_app.file_finder.open do ui.finder_close(&g_app.file_finder);
             else do ui.finder_open(&g_app.file_finder, g_app.workspace_root);
-        } elseif ctrl && raylib.IsKeyPressed(.F) {
+        } elseif (ctrl && raylib.IsKeyPressed(.F)) || (g_app.ed.motion.style == .Vim && g_app.ed.motion.mode == .Normal && raylib.IsKeyPressed(.SLASH)) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
             ui.finder_close(&g_app.file_finder);

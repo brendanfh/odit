@@ -4,7 +4,7 @@ package odit.ui
 // Onyx Editor ("odit") — Interactive Settings Overlay (`Ctrl+,`)
 // =============================================================================
 // Lets users adjust typography (font size, UI scale, line height), themes
-// (Mocha, Tokyo Night, Gruvbox, Light), and editor behavior live with instant
+// (Mocha, Tokyo Night, Gruvbox, Light, JBlow), and editor behavior live with instant
 // preview and automatic persistence to `odit.json`.
 
 use core { package }
@@ -196,13 +196,14 @@ settings_view_update_and_draw :: (sv: &SettingsView, screen_w, screen_h: f32) ->
 
     ThemePreset :: struct { id: str; label: str; }
     presets := ThemePreset.[
-        .{ "mocha",       "Mocha" },
-        .{ "tokyo_night", "Tokyo" },
-        .{ "gruvbox",     "Gruvbox" },
-        .{ "light",       "Light" },
+        .{ "mocha",            "Mocha" },
+        .{ "tokyo_night",      "Tokyo" },
+        .{ "gruvbox",          "Gruvbox" },
+        .{ "light",            "Light" },
+        .{ "jblow_nostalgia",  "JBlow" },
     ];
-    gap := 8.0f;
-    pill_w := (iw - gap * 3.0f) * 0.25f;
+    gap := 6.0f;
+    pill_w := (iw - gap * cast(f32) (presets.count - 1)) / cast(f32) presets.count;
     for p, idx in presets {
         bx := ix + cast(f32) idx * (pill_w + gap);
         is_cur := str.equal(cfg.theme, p.id);
