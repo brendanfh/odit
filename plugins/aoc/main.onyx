@@ -14,7 +14,8 @@ use core.encoding.json
 use odit.abi
 use odit.sdk
 
-STATE_FILE :: ".odit/aoc_state.json"
+STATE_FILE     :: ".odit/aoc_state.json"
+XMAS_CHIME_WAV :: #file_contents "xmas_chime.wav"
 
 RunSlot :: struct {
     should:   str;
@@ -108,6 +109,7 @@ AocPlugin :: struct {
     p1_time_tmp:   str;
     stage_elapsed: f32;
     xmas_time:     f32;
+    xmas_sfx:      u32;
 }
 
 // -----------------------------------------------------------------------------
@@ -128,6 +130,8 @@ init :: (self: &AocPlugin, window_id: u32) -> i32 {
     sdk.register_command("aoc.paste_test_p1",   "AoC: Paste Clipboard to Test Input (Part 1)", "");
     sdk.register_command("aoc.paste_test_p2",   "AoC: Paste Clipboard to Test Input (Part 2)", "");
     sdk.register_command("aoc.paste_real",      "AoC: Paste Clipboard to Real Input", "");
+    sdk.register_setting("aoc.sound_volume",    "AoC: Completion Sound Volume", .Float, "0.7");
+    self.xmas_sfx = sdk.audio_load_memory(XMAS_CHIME_WAV, "wav");
 
     if !load_state(self) {
         add_day_record(self, 1);
@@ -150,6 +154,17 @@ shutdown :: (self: &AocPlugin, window_id: u32) {
         sdk.proc_kill(self.proc_handle);
         self.proc_handle = 0;
     }
+    if self.xmas_sfx != 0 {
+        sdk.audio_unload(self.xmas_sfx);
+        self.xmas_sfx = 0;
+    }
+}
+
+#local
+play_complete_chime :: (self: &AocPlugin) {
+    if self.xmas_sfx == 0 do return;
+    vol := sdk.get_setting_f32("aoc.sound_volume", 0.7f);
+    if vol > 0.0f do sdk.audio_play(self.xmas_sfx, vol);
 }
 
 @sdk.PluginEvent
@@ -688,10 +703,17 @@ apply_results :: (self: &AocPlugin, rec: &DayRecord, is_test: bool, p1: str, p2:
     sdk.free_str(rec.last_error);
     rec.last_error = "";
     if is_test {
+        was_ok1 := rec.test_p1.should.count > 0 && str.equal(rec.test_p1.should, rec.test_p1.is);
+        was_ok2 := rec.test_p2.should.count > 0 && str.equal(rec.test_p2.should, rec.test_p2.is);
         sdk.free_str(rec.test_p1.is);       rec.test_p1.is       = sdk.copy_str(p1);
         sdk.free_str(rec.test_p2.is);       rec.test_p2.is       = sdk.copy_str(p2);
         sdk.free_str(rec.test_p1.time_str); rec.test_p1.time_str = sdk.copy_str(t1);
         sdk.free_str(rec.test_p2.time_str); rec.test_p2.time_str = sdk.copy_str(t2);
+        now_ok1 := rec.test_p1.should.count > 0 && str.equal(rec.test_p1.should, rec.test_p1.is);
+        now_ok2 := rec.test_p2.should.count > 0 && str.equal(rec.test_p2.should, rec.test_p2.is);
+        if (!was_ok1 && now_ok1) || (!was_ok2 && now_ok2) {
+            play_complete_chime(self);
+        }
         sdk.notify(.Info, tprintf("Day {} Test done (P1={}, P2={})", rec.day, p1, p2));
     } else {
         sdk.free_str(rec.real_p1.is);       rec.real_p1.is       = sdk.copy_str(p1);
@@ -1090,8 +1112,8 @@ render :: (self: &AocPlugin, window_id: u32, ctx: &abi.FrameContext) {
             }
 
             // Manual confirmation checkboxes (`[ ]` / `[v]` / `[x]`) + duration at end of row
-            render_real_checkbox(base_id + 5, x_stat, ry1, status_w, row_h, &d.real_p1, &state_dirty);
-            render_real_checkbox(base_id + 6, x_stat, ry2, status_w, row_h, &d.real_p2, &state_dirty);
+            render_real_checkbox(self, base_id + 5, x_stat, ry1, status_w, row_h, &d.real_p1, &state_dirty);
+            render_real_checkbox(self, base_id + 6, x_stat, ry2, status_w, row_h, &d.real_p2, &state_dirty);
             if running_this_real {
                 live_t := tprintf("{:.1}s", self.stage_elapsed);
                 sdk.draw_text(x_time + 2.0f, ry1 + 6.0f, live_t, 11.0f, sdk.theme_color(.Accent), .Mono);
@@ -1240,7 +1262,7 @@ draw_christmas_overlay :: (self: &AocPlugin, ctx: &abi.FrameContext) {
 }
 
 #local
-render_real_checkbox :: (id: u32, x, y, w, h: f32, slot: &RunSlot, dirty: &bool) {
+render_real_checkbox :: (self: &AocPlugin, id: u32, x, y, w, h: f32, slot: &RunSlot, dirty: &bool) {
     lbl := "[ ]";
     style := abi.ButtonFlags.Ghost;
     if slot.verified {
@@ -1260,6 +1282,7 @@ render_real_checkbox :: (id: u32, x, y, w, h: f32, slot: &RunSlot, dirty: &bool)
                 slot.should   = sdk.copy_str(slot.is);
                 slot.verified = true;
                 *dirty = true;
+                play_complete_chime(self);
                 sdk.notify(.Info, "Verified real AoC answer!");
             } else {
                 sdk.notify(.Warn, "Run Real first before verifying");
@@ -1269,6 +1292,7 @@ render_real_checkbox :: (id: u32, x, y, w, h: f32, slot: &RunSlot, dirty: &bool)
             sdk.free_str(slot.should);
             slot.should = sdk.copy_str(slot.is);
             *dirty = true;
+            play_complete_chime(self);
             sdk.notify(.Info, "Updated verified real AoC answer");
         } else {
             slot.verified = false;
