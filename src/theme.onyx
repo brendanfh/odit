@@ -146,7 +146,7 @@ theme_apply_preset :: (preset_name: str) {
         g_theme.colors[cast(u32) abi.ThemeColor.BgHover]       = 0x3E3832FF; // bg_hover
         g_theme.colors[cast(u32) abi.ThemeColor.BgSelection]   = 0x0000FFFF; // selection
         g_theme.colors[cast(u32) abi.ThemeColor.Border]        = 0x3A3530FF; // border
-        g_theme.colors[cast(u32) abi.ThemeColor.BorderFocused] = 0xFFFFFFFF; // cursor / keyword white
+        g_theme.colors[cast(u32) abi.ThemeColor.BorderFocused] = 0xBEBEBEFF; // cursor / keyword white
         g_theme.colors[cast(u32) abi.ThemeColor.TextPrimary]   = 0xD3B58DFF; // fg
         g_theme.colors[cast(u32) abi.ThemeColor.TextSecondary] = 0x9A8A74FF; // fg_muted
         g_theme.colors[cast(u32) abi.ThemeColor.TextDisabled]  = 0x126367FF; // line_nr
