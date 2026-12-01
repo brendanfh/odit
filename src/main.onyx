@@ -1676,7 +1676,6 @@ main :: (args: [] cstr) {
     }
     editor.gif_cache_shutdown();
     theme.theme_shutdown();
-    raylib.CloseWindow();
 
     // Cleanly shut down background debugger, LSP, and audio after window is gone.
     services.dbg_command(.Stop, 0);
