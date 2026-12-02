@@ -1,0 +1,168 @@
+// =============================================================================
+// ODIT Plugin: Terminal (`build/plugins/terminal.wasm`)
+// =============================================================================
+// Tabs and chrome only. The PTY, libghostty-vt grid, and keyboard capture
+// live in the host. Ctrl+` focuses this pane; while it is focused, keys go
+// to the shell except Ctrl+P, Ctrl+Tab, and Ctrl+`.
+
+#load "../../abi/abi.onyx"
+#load "../../sdk/plugin_sdk.onyx"
+
+use core { tprintf }
+use odit.abi
+use odit.sdk
+
+MAX_TABS :: 8
+
+Tab :: struct {
+    handle: u32;
+    exited: bool;
+    exit_code: i32;
+}
+
+@sdk.Plugin.{
+    id             = "odit.terminal",
+    title          = "Terminal",
+    version        = "0.1.0",
+    default_slot   = 2,
+    default_width  = 720.0f,
+    default_height = 280.0f,
+    event_mask     = 64,
+    allow_multiple = false,
+}
+TerminalPlugin :: struct {
+    tabs:    [MAX_TABS] Tab;
+    count:   i32;
+    active:  i32;
+}
+
+workspace_cwd :: () -> str {
+    n := abi.workspace_get_root(0, 0);
+    if n <= 0 do return "";
+    buf := make([] u8, n, context.temp_allocator);
+    got := abi.workspace_get_root(cast(u32) buf.data, cast(u32) n);
+    if got <= 0 do return "";
+    if got > buf.count do got = buf.count;
+    return buf[0 .. got];
+}
+
+open_tab :: (self: &TerminalPlugin) -> bool {
+    if self.count >= MAX_TABS {
+        sdk.notify(.Warn, "Terminal tab limit reached");
+        return false;
+    }
+    h := sdk.term_spawn(workspace_cwd(), "", 80, 24);
+    if h == 0 {
+        sdk.notify(.Error, "Failed to open a terminal");
+        return false;
+    }
+    self.tabs[self.count] = Tab.{ handle = h, exited = false, exit_code = 0 };
+    self.active = self.count;
+    self.count += 1;
+    return true;
+}
+
+close_tab :: (self: &TerminalPlugin, idx: i32) {
+    if idx < 0 || idx >= self.count do return;
+    sdk.term_kill(self.tabs[idx].handle);
+    i := idx;
+    while i + 1 < self.count {
+        self.tabs[i] = self.tabs[i + 1];
+        i += 1;
+    }
+    self.count -= 1;
+    if self.count <= 0 {
+        self.active = 0;
+        return;
+    }
+    if self.active > idx do self.active -= 1;
+    if self.active >= self.count do self.active = self.count - 1;
+    if self.active < 0 do self.active = 0;
+}
+
+@sdk.PluginInit
+init :: (self: &TerminalPlugin, window_id: u32) -> i32 {
+    sdk.register_command("terminal.new_tab", "Terminal: New Tab", "");
+    open_tab(self);
+    return 0;
+}
+
+@sdk.PluginShutdown
+shutdown :: (self: &TerminalPlugin, window_id: u32) {
+    i := 0;
+    while i < self.count {
+        sdk.term_kill(self.tabs[i].handle);
+        i += 1;
+    }
+    self.count = 0;
+}
+
+@sdk.PluginEvent
+on_event :: (self: &TerminalPlugin, window_id: u32, event: sdk.Event) {
+    switch event {
+        case .Command as cmd {
+            if cmd == "terminal.new_tab" do open_tab(self);
+        }
+        case _ {}
+    }
+}
+
+@sdk.PluginRender
+render :: (self: &TerminalPlugin, window_id: u32, ctx: &abi.FrameContext) {
+    focused := (ctx.flags & abi.FRAME_FLAG_FOCUSED) != 0;
+
+    active := self.active;
+    if active < 0 || active >= self.count do active = 0;
+    self.active = active;
+
+    handle: u32 = 0;
+    if self.count > 0 do handle = self.tabs[active].handle;
+    if focused && handle != 0 do sdk.set_key_mode(true, handle);
+    else do sdk.set_key_mode(false, 0);
+
+    pad: f32 = 6.0f;
+    bar_h: f32 = 28.0f;
+    x := pad;
+    btn_w: f32 = 28.0f;
+
+    if sdk.is_clicked(sdk.button(1, pad, 4.0f, btn_w, 22.0f, "+", .{})) {
+        open_tab(self);
+    }
+    x = pad + btn_w + 6.0f;
+
+    i := 0;
+    while i < self.count && x < ctx.width - 36.0f {
+        tab_w: f32 = 120.0f;
+        if x + tab_w > ctx.width - 8.0f do tab_w = ctx.width - 8.0f - x;
+        if tab_w < 40.0f do break;
+        label := tprintf("shell {}", i + 1);
+        st, code := sdk.term_poll(self.tabs[i].handle);
+        if st == 2 || st == 4 {
+            self.tabs[i].exited = true;
+            self.tabs[i].exit_code = code;
+            label = tprintf("exit {}", code);
+        }
+        style: abi.ButtonFlags = .{};
+        if i == self.active do style = .Active;
+        if sdk.is_clicked(sdk.button(cast(u32) (10 + i), x, 4.0f, tab_w - 22.0f, 22.0f, label, style)) {
+            self.active = i;
+        }
+        if sdk.is_clicked(sdk.button(cast(u32) (40 + i), x + tab_w - 20.0f, 4.0f, 18.0f, 22.0f, "x", .{})) {
+            close_tab(self, i);
+            break;
+        }
+        x += tab_w + 4.0f;
+        i += 1;
+    }
+
+    grid_y := bar_h;
+    grid_h := ctx.height - bar_h;
+    if grid_h < 1.0 do grid_h = 1.0;
+    if self.count > 0 && self.active >= 0 && self.active < self.count {
+        h := self.tabs[self.active].handle;
+        sdk.term_draw(h, 0.0f, grid_y, ctx.width, grid_h);
+        title := sdk.term_title(h);
+        if title.count > 0 do sdk.set_title(title);
+        else do sdk.set_title("Terminal");
+    }
+}

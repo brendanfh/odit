@@ -22,12 +22,32 @@ def onyx-bin []: nothing -> string {
     (onyx-path) | path join "bin" "onyx"
 }
 
+# Fetch the libghostty-vt 1.0.2 macOS static library and C headers.
+def ensure-ghostty [] {
+    let root = "third_party/ghostty-vt"
+    let lib = $"($root)/libghostty-vt.a"
+    let hdr = $"($root)/include/ghostty/vt.h"
+    if ($lib | path exists) and ($hdr | path exists) { return }
+    print "Fetching libghostty-vt 1.0.2..."
+    mkdir $root
+    let zip = $"($root)/ghostty-vt.xcframework.zip"
+    ^curl -fsSL -o $zip "https://release.files.ghostty.org/libghostty-vt/1.0.2/ghostty-vt-1.0.2.xcframework.zip"
+    let xcf = $"($root)/xcf"
+    mkdir $xcf
+    ^unzip -qo $zip -d $xcf
+    mkdir $"($root)/include"
+    cp -R $"($xcf)/ghostty-vt.xcframework/macos-arm64_x86_64/Headers/." $"($root)/include"
+    cp $"($xcf)/ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a" $lib
+}
+
 # Build the native C libonyx bridge (`bin/odit_wasm_host.so`)
 export def "main native" [] {
     mkdir bin
+    ensure-ghostty
     let inc = ((onyx-path) | path join "include")
+    let vt = "third_party/ghostty-vt"
     print "Building native libonyx bridge -> bin/odit_wasm_host.so"
-    ^gcc -O2 -fPIC -shared -Wall -Wno-missing-braces -Wno-unused-parameter $"-I($inc)" native/wasm_host.c -o bin/odit_wasm_host.so -ldl
+    ^gcc -O2 -fPIC -shared -Wall -Wno-missing-braces -Wno-unused-parameter $"-I($inc)" $"-I($vt)/include" -DGHOSTTY_STATIC native/wasm_host.c native/terminal.c -o bin/odit_wasm_host.so $"($vt)/libghostty-vt.a" -ldl
     # Onyx loads .dylib on Darwin. The bridge is the same Mach-O either way.
     if ((^uname | str trim) == "Darwin") {
         cp -f bin/odit_wasm_host.so bin/odit_wasm_host.dylib

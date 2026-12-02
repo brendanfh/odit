@@ -113,6 +113,21 @@ All coordinates are window-local `(0, 0) .. (ctx.width, ctx.height)` and clipped
 | :---: | :--- | :---: |
 | `90–94` | `debug_toggle_breakpoint`, `debug_get_breakpoints`, `debug_start`, `debug_command`, `debug_get_state` | Live |
 
+### F. Embedded terminal (`100..107`)
+
+The host owns the PTY and libghostty-vt. A plugin calls `host_set_key_mode(1, handle)` while its pane is focused so keys are encoded for that session instead of the editor. `term_draw` paints the grid in pane-local pixels.
+
+| Opcode | Function | Status |
+| :---: | :--- | :---: |
+| `100` | `host_set_key_mode(mode, term_handle)` | Live |
+| `101` | `term_spawn(cwd..., shell..., cols, rows) -> handle` | Live |
+| `102` | `term_resize(handle, cols, rows, cell_w, cell_h)` | Live |
+| `103` | `term_poll(handle, out_exit_code_ptr) -> ProcState` | Live |
+| `104` | `term_kill(handle)` | Live |
+| `105` | `term_paste(handle, text...)` | Live |
+| `106` | `term_draw(handle, x, y, w, h)` | Live |
+| `107` | `term_title(handle, out...) -> i32` | Live |
+
 ---
 
 ## Authoring a New WASM Plugin

@@ -4,7 +4,7 @@ package odit.theme
 // Onyx Editor ("odit") — Theme Presets, Crisp Fonts & Safe Raylib Text Helpers
 // =============================================================================
 
-use core { memory, alloc }
+use core { memory, alloc, cptr }
 use raylib
 use odit.abi
 
@@ -12,6 +12,8 @@ Theme :: struct {
     name:          str;
     font_mono:     raylib.Font;
     font_loaded:   bool;
+    font_term:     raylib.Font;
+    font_term_own: bool;   // false when font_term aliases font_mono
     colors:        [16] u32;
 
     // Syntax highlighting colors (0xRRGGBBAA)
@@ -200,6 +202,68 @@ theme_apply_preset :: (preset_name: str) {
     g_theme.syn_tag       = 0xF5C2E7FF;
 }
 
+#local
+push_cp_range :: (cps: [] i32, n: &i32, lo: i32, hi: i32) {
+    c := lo;
+    while c <= hi && n.* < cps.count {
+        cps[n.*] = c;
+        n.* += 1;
+        c += 1;
+    }
+}
+
+#local
+mono_codepoints :: () -> [] i32 {
+    cps := make([] i32, 800, context.temp_allocator);
+    n := 0;
+    push_cp_range(cps, &n, 32, 126);
+    push_cp_range(cps, &n, 0xA0, 0xFF);
+    push_cp_range(cps, &n, 0x2190, 0x21FF);
+    push_cp_range(cps, &n, 0x2500, 0x259F);
+    push_cp_range(cps, &n, 0x2800, 0x28FF);
+    push_cp_range(cps, &n, 0xE0A0, 0xE0D4);
+    if n <= 0 do return cps[0 .. 0];
+    return cps[0 .. n];
+}
+
+// Symbols a TUI actually draws: box/block, geometric, braille, arrows, and the
+// private-use icons shipped in Nerd Fonts (powerline, devicons, Font Awesome).
+#local
+term_codepoints :: () -> [] i32 {
+    cps := make([] i32, 5200, context.temp_allocator);
+    n := 0;
+    push_cp_range(cps, &n, 32, 126);
+    push_cp_range(cps, &n, 0xA0, 0x24F);
+    push_cp_range(cps, &n, 0x370, 0x3FF);
+    push_cp_range(cps, &n, 0x2000, 0x206F);
+    push_cp_range(cps, &n, 0x2070, 0x209F);
+    push_cp_range(cps, &n, 0x20A0, 0x20CF);
+    push_cp_range(cps, &n, 0x2100, 0x214F);
+    push_cp_range(cps, &n, 0x2190, 0x21FF);
+    push_cp_range(cps, &n, 0x2200, 0x22FF);
+    push_cp_range(cps, &n, 0x2300, 0x23FF);
+    push_cp_range(cps, &n, 0x2460, 0x24FF);
+    push_cp_range(cps, &n, 0x2500, 0x27BF);
+    push_cp_range(cps, &n, 0x2800, 0x28FF);
+    push_cp_range(cps, &n, 0x2B00, 0x2BFF);
+    push_cp_range(cps, &n, 0xE0A0, 0xE0D7);
+    push_cp_range(cps, &n, 0xE5FA, 0xE6B2);
+    push_cp_range(cps, &n, 0xE700, 0xE7C5);
+    push_cp_range(cps, &n, 0xF000, 0xF2E0);
+    push_cp_range(cps, &n, 0x1FB00, 0x1FBCA);
+    if n <= 0 do return cps[0 .. 0];
+    return cps[0 .. n];
+}
+
+#local
+try_load_mono :: (path: cstr, cps: [] i32) -> bool {
+    raylib.LoadFontEx(path, 48, cps, &g_theme.font_mono);
+    if g_theme.font_mono.texture.id == 0 do return false;
+    raylib.SetTextureFilter(g_theme.font_mono.texture, .BILINEAR);
+    g_theme.font_loaded = true;
+    return true;
+}
+
 theme_load_font :: (custom_font_path: str = "") {
     if g_theme.font_loaded {
         raylib.UnloadFont(g_theme.font_mono);
@@ -207,42 +271,71 @@ theme_load_font :: (custom_font_path: str = "") {
     }
 
     empty_cp: [] i32 = .{ null, 0 };
+    rich_cp := mono_codepoints();
+    loaded := false;
 
     // Try user-configured font path first
     if custom_font_path.count > 0 {
         cpath := to_temp_cstr(custom_font_path);
         if raylib.FileExists(cpath) {
-            raylib.LoadFontEx(cpath, 48, empty_cp, &g_theme.font_mono);
-            if g_theme.font_mono.texture.id != 0 {
-                raylib.SetTextureFilter(g_theme.font_mono.texture, .BILINEAR);
-                g_theme.font_loaded = true;
-                return;
-            }
+            if try_load_mono(cpath, rich_cp) do loaded = true;
+            elseif try_load_mono(cpath, empty_cp) do loaded = true;
         }
     }
 
     // Fallback to bundled or system monospace fonts (rasterized at 48px for sharp scaling)
-    font_candidates := .[
-        "assets/fonts/JetBrainsMono-Regular.ttf",
-        "/Users/brendan/Library/Fonts/JetBrainsMono-Regular.ttf",
-        "assets/fonts/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    ];
+    if !loaded {
+        font_candidates := .[
+            "assets/fonts/JetBrainsMono-Regular.ttf",
+            "assets/fonts/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ];
 
-    for path in font_candidates {
-        cpath := cast(cstr) path.data;
-        if raylib.FileExists(cpath) {
-            raylib.LoadFontEx(cpath, 48, empty_cp, &g_theme.font_mono);
-            if g_theme.font_mono.texture.id != 0 {
-                raylib.SetTextureFilter(g_theme.font_mono.texture, .BILINEAR);
-                g_theme.font_loaded = true;
-                return;
+        for path in font_candidates {
+            if loaded do break;
+            cpath := cast(cstr) path.data;
+            if raylib.FileExists(cpath) {
+                if try_load_mono(cpath, rich_cp) do loaded = true;
+                elseif try_load_mono(cpath, empty_cp) do loaded = true;
             }
         }
     }
 
-    raylib.GetFontDefault(&g_theme.font_mono);
+    if !loaded do raylib.GetFontDefault(&g_theme.font_mono);
+    load_term_font();
+}
+
+#local
+load_term_font :: () {
+    if g_theme.font_term_own {
+        raylib.UnloadFont(g_theme.font_term);
+        g_theme.font_term_own = false;
+    }
+    full := term_codepoints();
+    medium := mono_codepoints();
+    candidates := .[
+        "assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
+        "assets/fonts/JetBrainsMono-Regular.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    for path in candidates {
+        cpath := cast(cstr) path.data;
+        if !raylib.FileExists(cpath) do continue;
+        raylib.LoadFontEx(cpath, 48, full, &g_theme.font_term);
+        if g_theme.font_term.texture.id == 0 {
+            raylib.LoadFontEx(cpath, 48, medium, &g_theme.font_term);
+        }
+        if g_theme.font_term.texture.id != 0 {
+            raylib.SetTextureFilter(g_theme.font_term.texture, .BILINEAR);
+            g_theme.font_term_own = true;
+            return;
+        }
+    }
+    g_theme.font_term = g_theme.font_mono;
+    g_theme.font_term_own = false;
 }
 
 theme_init :: (preset_name: str = "mocha", custom_font_path: str = "") {
@@ -251,6 +344,10 @@ theme_init :: (preset_name: str = "mocha", custom_font_path: str = "") {
 }
 
 theme_shutdown :: () {
+    if g_theme.font_term_own {
+        raylib.UnloadFont(g_theme.font_term);
+        g_theme.font_term_own = false;
+    }
     if g_theme.font_loaded {
         raylib.UnloadFont(g_theme.font_mono);
         g_theme.font_loaded = false;
@@ -277,6 +374,14 @@ to_temp_cstr :: (s: str) -> cstr {
     return cast(cstr) buf.data;
 }
 
+measure_term_text :: (text: str, font_size: f32) -> (w: f32, h: f32) {
+    if text.count == 0 do return 0.0, 0.0;
+    cs := to_temp_cstr(text);
+    sz: raylib.Vector2;
+    raylib.MeasureTextEx(term_font(), cs, font_size, 0.0f, &sz);
+    return sz.x, sz.y;
+}
+
 measure_text :: (text: str, font_size: f32) -> f32 {
     if text.count == 0 do return 0.0;
     cs := to_temp_cstr(text);
@@ -289,6 +394,40 @@ draw_text :: (x, y: f32, text: str, font_size: f32, rgba: u32) {
     if text.count == 0 do return;
     cs := to_temp_cstr(text);
     raylib.DrawTextEx(g_theme.font_mono, cs, .{ x, y }, font_size, 0.0f, rgba_to_rl(rgba));
+}
+
+term_font :: () -> raylib.Font {
+    if g_theme.font_term.texture.id != 0 do return g_theme.font_term;
+    return g_theme.font_mono;
+}
+
+#local
+cptr_at :: macro (p: cptr($T), idx: i32) -> cptr(T) {
+    return cptr(T).{ p.data + cast(u64) idx * cast(u64) sizeof T };
+}
+
+#local
+glyph_matches :: (font: raylib.Font, idx: i32, cp: i32) -> bool {
+    if idx < 0 || idx >= font.glyphCount do return false;
+    info := cptr_at(font.glyphs, idx)->read();
+    return info.value == cp;
+}
+
+/// Draw one terminal glyph at its natural size. Box drawing is stroked
+/// separately so a thin rule is not scaled up into a solid cell.
+draw_term_glyph :: (x, y: f32, cp: u32, font_size: f32, rgba: u32) {
+    if cp == 0 do return;
+    font := term_font();
+    icp := cast(i32) cp;
+    idx := raylib.GetGlyphIndex(font, icp);
+    if !glyph_matches(font, idx, icp) do return;
+    raylib.DrawTextCodepoint(font, icp, .{ x, y }, font_size, rgba_to_rl(rgba));
+}
+
+draw_term_text :: (x, y: f32, text: str, font_size: f32, rgba: u32) {
+    if text.count == 0 do return;
+    cs := to_temp_cstr(text);
+    raylib.DrawTextEx(term_font(), cs, .{ x, y }, font_size, 0.0f, rgba_to_rl(rgba));
 }
 
 draw_rect :: (x, y, w, h: f32, fill_rgba: u32, radius: f32 = 0.0, border_rgba: u32 = 0, border_w: f32 = 0.0) {

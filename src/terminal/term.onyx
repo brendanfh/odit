@@ -1,0 +1,670 @@
+package odit.terminal
+
+// Host terminal surface. libghostty-vt and the PTY live in odit_wasm_host;
+// this package turns Raylib input into key/mouse events and paints cells.
+
+use core { memory, cptr }
+use raylib
+use odit.settings
+use odit.theme
+use odit.ui
+
+CELL_BOLD      :: 1 << 0
+CELL_ITALIC    :: 1 << 1
+CELL_FAINT     :: 1 << 2
+CELL_INVERSE   :: 1 << 3
+CELL_UNDERLINE :: 1 << 4
+CELL_STRIKE    :: 1 << 5
+CELL_WIDE      :: 1 << 6
+CELL_SPACER    :: 1 << 7
+CELL_SELECTED  :: 1 << 8
+CELL_INVISIBLE :: 1 << 9
+
+TermCell :: struct {
+    fg:        u32;
+    bg:        u32;
+    flags:     u32;
+    utf8_len:  u32;
+    utf8:      [16] u8;
+}
+
+TermInfo :: struct {
+    cols:            u32;
+    rows:            u32;
+    cursor_x:        u32;
+    cursor_y:        u32;
+    cursor_visible:  u32;
+    cursor_blink:    u32;
+    mouse_tracking:  u32;
+    fg:              u32;
+    bg:              u32;
+    cursor_color:    u32;
+    bell:            u32;
+    dirty:           u32;
+}
+
+#foreign "odit_wasm_host" {
+    native_term_spawn          :: (cwd: rawptr, cwd_len: i32, shell: rawptr, shell_len: i32, cols: i32, rows: i32) -> u32 ---
+    native_term_set_colors     :: (handle: u32, rgba: rawptr, count: i32) -> i32 ---
+    native_term_resize         :: (handle: u32, cols: i32, rows: i32, cell_w: i32, cell_h: i32) -> i32 ---
+    native_term_kill           :: (handle: u32) -> i32 ---
+    native_term_poll           :: (handle: u32, out_exit: rawptr) -> u32 ---
+    native_term_paste          :: (handle: u32, text: rawptr, len: i32) -> i32 ---
+    native_term_write          :: (handle: u32, text: rawptr, len: i32) -> i32 ---
+    native_term_key            :: (handle: u32, rl_key: i32, action: i32, mods: i32, utf8: rawptr, utf8_len: i32) -> i32 ---
+    native_term_pointer        :: (handle: u32, x: i32, y: i32, cell_w: i32, cell_h: i32, grid_w: i32, grid_h: i32, down_mask: i32, pressed_mask: i32, released_mask: i32, wheel: i32, mods: i32, flags: i32) -> i32 ---
+    native_term_info           :: (handle: u32, out: rawptr) -> i32 ---
+    native_term_cells          :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
+    native_term_title          :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
+    native_term_copy           :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
+    native_term_pump           :: () -> i32 ---
+    native_term_count          :: () -> i32 ---
+    native_term_wait           :: (timeout_ms: i32) -> i32 ---
+    native_term_set_clipboard  :: (text: rawptr, len: i32) -> void ---
+    native_term_take_clipboard :: (out: rawptr, cap: i32) -> i32 ---
+}
+
+g_term_blink: f32;
+
+term_tick :: (dt: f32) {
+    g_term_blink += dt;
+}
+
+term_blink_phase :: () -> i32 {
+    return cast(i32) (g_term_blink * 2.0f) % 2;
+}
+
+term_blink_timer :: () -> f32 {
+    return g_term_blink;
+}
+
+term_session_count :: () -> i32 {
+    return native_term_count();
+}
+
+term_pump_io :: () -> bool {
+    return native_term_pump() != 0;
+}
+
+term_wait_ms :: (ms: i32) -> bool {
+    if ms < 1 do ms = 1;
+    return native_term_wait(ms) != 0;
+}
+
+term_spawn :: (cwd: str, shell: str, cols: i32, rows: i32) -> u32 {
+    cwd_ptr := cast(rawptr) null;
+    cwd_len := 0;
+    if cwd.count > 0 {
+        cwd_ptr = cwd.data;
+        cwd_len = cwd.count;
+    }
+    sh_ptr := cast(rawptr) null;
+    sh_len := 0;
+    if shell.count > 0 {
+        sh_ptr = shell.data;
+        sh_len = shell.count;
+    }
+    return native_term_spawn(cwd_ptr, cwd_len, sh_ptr, sh_len, cols, rows);
+}
+
+term_kill :: (handle: u32) -> i32 {
+    if handle == 0 do return -1;
+    return native_term_kill(handle);
+}
+
+term_poll :: (handle: u32) -> (state: u32, exit_code: i32) {
+    code: i32 = 0;
+    if handle == 0 do return 0, 0;
+    st := native_term_poll(handle, &code);
+    return st, code;
+}
+
+term_title :: (handle: u32, allocator := context.temp_allocator) -> str {
+    if handle == 0 do return "";
+    n := native_term_title(handle, null, 0);
+    if n <= 0 do return "";
+    buf := make([] u8, n, allocator);
+    got := native_term_title(handle, buf.data, buf.count);
+    if got <= 0 do return "";
+    if got > buf.count do got = buf.count;
+    return buf[0 .. got];
+}
+
+// Pull an OSC 52 clipboard write into the system clipboard, then cache the
+// system clipboard so a later OSC 52 read can answer without leaving C.
+term_sync_clipboard :: () {
+    if ui.g_ui.headless do return;
+    n := native_term_take_clipboard(null, 0);
+    if n > 0 {
+        buf := make([] u8, n, context.temp_allocator);
+        got := native_term_take_clipboard(buf.data, buf.count);
+        if got > 0 {
+            raylib.SetClipboardText(cptr.make(theme.to_temp_cstr(buf[0 .. got])));
+        }
+    }
+    if native_term_count() <= 0 do return;
+    cp := raylib.GetClipboardText();
+    if cp.data == 0 {
+        native_term_set_clipboard(null, 0);
+        return;
+    }
+    bytes := cptr.extract_str(cp, .[]);
+    if bytes <= 0 {
+        native_term_set_clipboard(null, 0);
+        return;
+    }
+    if bytes > 262144 do bytes = 262144;
+    buf := make([] u8, cast(i32) bytes, context.temp_allocator);
+    cptr.extract_str(cp, buf);
+    native_term_set_clipboard(buf.data, buf.count);
+}
+
+#local
+utf8_push :: (buf: [] u8, n: i32, cp: u32) -> i32 {
+    if cp < 0x80 {
+        if n + 1 > buf.count do return n;
+        buf[n] = cast(u8) cp;
+        return n + 1;
+    } elseif cp < 0x800 {
+        if n + 2 > buf.count do return n;
+        buf[n]     = cast(u8) (0xC0 | (cp >> 6));
+        buf[n + 1] = cast(u8) (0x80 | (cp & 0x3F));
+        return n + 2;
+    } elseif cp < 0x10000 {
+        if n + 3 > buf.count do return n;
+        buf[n]     = cast(u8) (0xE0 | (cp >> 12));
+        buf[n + 1] = cast(u8) (0x80 | ((cp >> 6) & 0x3F));
+        buf[n + 2] = cast(u8) (0x80 | (cp & 0x3F));
+        return n + 3;
+    }
+    if n + 4 > buf.count do return n;
+    buf[n]     = cast(u8) (0xF0 | (cp >> 18));
+    buf[n + 1] = cast(u8) (0x80 | ((cp >> 12) & 0x3F));
+    buf[n + 2] = cast(u8) (0x80 | ((cp >> 6) & 0x3F));
+    buf[n + 3] = cast(u8) (0x80 | (cp & 0x3F));
+    return n + 4;
+}
+
+#local
+feed_one :: (handle: u32, key: i32, mods: i32, utf: [] u8, left: &i32) {
+    k := cast(raylib.KeyboardKey) key;
+    pressed := raylib.IsKeyPressed(k);
+    repeat := raylib.IsKeyPressedRepeat(k);
+    released := raylib.IsKeyReleased(k);
+    if pressed || repeat {
+        action := 1 if pressed else 2;
+        n := left.*;
+        ptr := cast(rawptr) null;
+        if n > 0 do ptr = utf.data;
+        used := native_term_key(handle, key, action, mods, ptr, n);
+        if used != 0 do left.* = 0;
+    }
+    if released {
+        native_term_key(handle, key, 0, mods, null, 0);
+    }
+}
+
+// Encode the frame's keys into the PTY. Cmd+C / Cmd+V stay on the host clipboard.
+term_feed_keys :: (handle: u32) {
+    if handle == 0 || ui.g_ui.headless do return;
+
+    super := raylib.IsKeyDown(.LEFT_SUPER) || raylib.IsKeyDown(.RIGHT_SUPER);
+    if super {
+        if raylib.IsKeyPressed(.C) {
+            n := native_term_copy(handle, null, 0);
+            if n > 0 {
+                buf := make([] u8, n, context.temp_allocator);
+                got := native_term_copy(handle, buf.data, buf.count);
+                if got > 0 {
+                    raylib.SetClipboardText(cptr.make(theme.to_temp_cstr(buf[0 .. got])));
+                }
+            }
+        }
+        if raylib.IsKeyPressed(.V) {
+            cp := raylib.GetClipboardText();
+            if cp.data != 0 {
+                bytes := cptr.extract_str(cp, .[]);
+                if bytes > 0 {
+                    if bytes > 262144 do bytes = 262144;
+                    buf := make([] u8, cast(i32) bytes, context.temp_allocator);
+                    cptr.extract_str(cp, buf);
+                    native_term_paste(handle, buf.data, buf.count);
+                }
+            }
+        }
+        while raylib.GetCharPressed() > 0 {}
+        return;
+    }
+
+    utf := make([] u8, 128, context.temp_allocator);
+    un := 0;
+    while true {
+        ch := raylib.GetCharPressed();
+        if ch <= 0 do break;
+        un = utf8_push(utf, un, cast(u32) ch);
+    }
+
+    mods := 0;
+    if raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT) do mods |= 1;
+    if raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL) do mods |= 2;
+    if raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT) do mods |= 4;
+
+    left := un;
+    if (mods & 6) != 0 do left = 0;
+
+    k := 65;
+    while k <= 90 {
+        feed_one(handle, k, mods, utf, &left);
+        k += 1;
+    }
+    k = 48;
+    while k <= 57 {
+        feed_one(handle, k, mods, utf, &left);
+        k += 1;
+    }
+
+    specials := i32.[
+        32, 39, 44, 45, 46, 47, 59, 61, 91, 92, 93, 96,
+        256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
+        290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301,
+        320, 321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336,
+        340, 341, 342, 344, 345, 346,
+    ];
+    for sk in specials {
+        feed_one(handle, sk, mods, utf, &left);
+    }
+
+    if left > 0 {
+        native_term_write(handle, utf.data, left);
+    }
+}
+
+#local
+cell_str :: (cell: &TermCell) -> str {
+    n := cast(i32) cell.utf8_len;
+    if n <= 0 do return "";
+    if n > 16 do n = 16;
+    return str.{ cast([&] u8) &cell.utf8[0], n };
+}
+
+#local
+mix_rgb :: (a, b: u32, t: f32) -> u32 {
+    ar := cast(f32) ((a >> 24) & 0xFF);
+    ag := cast(f32) ((a >> 16) & 0xFF);
+    ab := cast(f32) ((a >> 8) & 0xFF);
+    br := cast(f32) ((b >> 24) & 0xFF);
+    bg := cast(f32) ((b >> 16) & 0xFF);
+    bb := cast(f32) ((b >> 8) & 0xFF);
+    u := 1.0f - t;
+    r := cast(u32) (ar * u + br * t);
+    g := cast(u32) (ag * u + bg * t);
+    bl := cast(u32) (ab * u + bb * t);
+    return (r << 24) | (g << 16) | (bl << 8) | 0xFF;
+}
+
+#local
+apply_term_theme :: (handle: u32) {
+    fg := theme.get_color(.TextPrimary);
+    bg := theme.get_color(.BgBase);
+    cur := theme.get_color(.BorderFocused);
+    err := theme.get_color(.Error);
+    ok := theme.get_color(.Success);
+    warn := theme.get_color(.Warning);
+    info := theme.get_color(.Info);
+    accent := theme.get_color(.Accent);
+    muted := theme.get_color(.TextDisabled);
+    cyan := mix_rgb(info, ok, 0.45f);
+    cols: [19] u32;
+    cols[0] = fg;
+    cols[1] = bg;
+    cols[2] = cur;
+    cols[3] = mix_rgb(bg, 0x000000FF, 0.45f);
+    cols[4] = err;
+    cols[5] = ok;
+    cols[6] = warn;
+    cols[7] = info;
+    cols[8] = accent;
+    cols[9] = cyan;
+    cols[10] = fg;
+    cols[11] = muted;
+    cols[12] = mix_rgb(err, 0xFFFFFFFF, 0.35f);
+    cols[13] = mix_rgb(ok, 0xFFFFFFFF, 0.35f);
+    cols[14] = mix_rgb(warn, 0xFFFFFFFF, 0.35f);
+    cols[15] = mix_rgb(info, 0xFFFFFFFF, 0.35f);
+    cols[16] = mix_rgb(accent, 0xFFFFFFFF, 0.35f);
+    cols[17] = mix_rgb(cyan, 0xFFFFFFFF, 0.35f);
+    cols[18] = mix_rgb(fg, 0xFFFFFFFF, 0.28f);
+    native_term_set_colors(handle, &cols[0], 19);
+}
+
+#local
+utf8_cp :: (cell: &TermCell) -> (cp: u32, n: i32) {
+    len := cast(i32) cell.utf8_len;
+    if len <= 0 do return 0, 0;
+    b0 := cast(u32) cell.utf8[0];
+    if b0 < 0x80 do return b0, 1;
+    if len >= 2 && (b0 & 0xE0) == 0xC0 {
+        return ((b0 & 0x1F) << 6) | (cast(u32) cell.utf8[1] & 0x3F), 2;
+    }
+    if len >= 3 && (b0 & 0xF0) == 0xE0 {
+        return ((b0 & 0x0F) << 12) | ((cast(u32) cell.utf8[1] & 0x3F) << 6) | (cast(u32) cell.utf8[2] & 0x3F), 3;
+    }
+    if len >= 4 && (b0 & 0xF8) == 0xF0 {
+        cp := ((b0 & 0x07) << 18) | ((cast(u32) cell.utf8[1] & 0x3F) << 12) | ((cast(u32) cell.utf8[2] & 0x3F) << 6) | (cast(u32) cell.utf8[3] & 0x3F);
+        return cp, 4;
+    }
+    return b0, 1;
+}
+
+// Stroke box-drawing as hairlines through the cell center. Stretching the
+// font bitmap to the cell turns a 1px rule into a solid block, and bilinear
+// filtering smears its antialiased edge into a fade.
+#local
+snap :: (v: f32) -> f32 {
+    return cast(f32) cast(i32) (v + 0.5f);
+}
+
+#local
+stroke_h :: (x0, x1, ymid, t: f32, rgba: u32) {
+    left := x0;
+    right := x1;
+    if right < left {
+        left = x1;
+        right = x0;
+    }
+    theme.draw_rect(snap(left), snap(ymid - t * 0.5f), snap(right) - snap(left), t, rgba, 0.0);
+}
+
+#local
+stroke_v :: (xmid, y0, y1, t: f32, rgba: u32) {
+    top := y0;
+    bot := y1;
+    if bot < top {
+        top = y1;
+        bot = y0;
+    }
+    theme.draw_rect(snap(xmid - t * 0.5f), snap(top), t, snap(bot) - snap(top), rgba, 0.0);
+}
+
+#local
+stroke_quad :: (x0, y0, cx, cy, x2, y2, t: f32, rgba: u32) {
+    col := theme.rgba_to_rl(rgba);
+    prev_x := x0;
+    prev_y := y0;
+    step := 1;
+    while step <= 6 {
+        u := cast(f32) step / 6.0f;
+        omu := 1.0f - u;
+        px := omu * omu * x0 + 2.0f * omu * u * cx + u * u * x2;
+        py := omu * omu * y0 + 2.0f * omu * u * cy + u * u * y2;
+        raylib.DrawLineEx(.{ prev_x, prev_y }, .{ px, py }, t, col);
+        prev_x = px;
+        prev_y = py;
+        step += 1;
+    }
+}
+
+// Bits: left, right, up, down. Heavy and double reuse the same topology.
+#local
+box_mask :: (cp: u32) -> (mask: i32, heavy: bool, double: bool, known: bool) {
+    if cp == 0x2500 do return 3, false, false, true;
+    if cp == 0x2501 do return 3, true, false, true;
+    if cp == 0x2502 do return 12, false, false, true;
+    if cp == 0x2503 do return 12, true, false, true;
+    if cp == 0x250C || cp == 0x250F do return 10, cp == 0x250F, false, true;
+    if cp == 0x2510 || cp == 0x2513 do return 9, cp == 0x2513, false, true;
+    if cp == 0x2514 || cp == 0x2517 do return 6, cp == 0x2517, false, true;
+    if cp == 0x2518 || cp == 0x251B do return 5, cp == 0x251B, false, true;
+    if cp == 0x251C || cp == 0x2523 do return 14, cp == 0x2523, false, true;
+    if cp == 0x2524 || cp == 0x252B do return 13, cp == 0x252B, false, true;
+    if cp == 0x252C || cp == 0x2533 do return 11, cp == 0x2533, false, true;
+    if cp == 0x2534 || cp == 0x253B do return 7, cp == 0x253B, false, true;
+    if cp == 0x253C || cp == 0x254B do return 15, cp == 0x254B, false, true;
+    if cp == 0x2550 do return 3, false, true, true;
+    if cp == 0x2551 do return 12, false, true, true;
+    if cp == 0x2554 do return 10, false, true, true;
+    if cp == 0x2557 do return 9, false, true, true;
+    if cp == 0x255A do return 6, false, true, true;
+    if cp == 0x255D do return 5, false, true, true;
+    if cp == 0x2560 do return 14, false, true, true;
+    if cp == 0x2563 do return 13, false, true, true;
+    if cp == 0x2566 do return 11, false, true, true;
+    if cp == 0x2569 do return 7, false, true, true;
+    if cp == 0x256C do return 15, false, true, true;
+    return 0, false, false, false;
+}
+
+#local
+draw_box :: (x, y, w, h: f32, cp: u32, rgba: u32, fs: f32) -> bool {
+    t := 1.0f;
+    if fs >= 17.0 do t = 2.0f;
+    mx := x + w * 0.5f;
+    my := y + h * 0.5f;
+    pad := 0.5f;
+
+    if cp == 0x2504 || cp == 0x2505 || cp == 0x2508 || cp == 0x2509 {
+        thick := t;
+        if cp == 0x2505 || cp == 0x2509 do thick = t + 1.0f;
+        parts := 3;
+        if cp == 0x2508 || cp == 0x2509 do parts = 4;
+        seg := w / cast(f32) (parts * 2 - 1);
+        i := 0;
+        while i < parts {
+            x0 := x + cast(f32) (i * 2) * seg;
+            stroke_h(x0, x0 + seg, my, thick, rgba);
+            i += 1;
+        }
+        return true;
+    }
+    if cp == 0x2506 || cp == 0x2507 || cp == 0x250A || cp == 0x250B {
+        thick := t;
+        if cp == 0x2507 || cp == 0x250B do thick = t + 1.0f;
+        parts := 3;
+        if cp == 0x250A || cp == 0x250B do parts = 4;
+        seg := h / cast(f32) (parts * 2 - 1);
+        i := 0;
+        while i < parts {
+            y0 := y + cast(f32) (i * 2) * seg;
+            stroke_v(mx, y0, y0 + seg, thick, rgba);
+            i += 1;
+        }
+        return true;
+    }
+    if cp == 0x2571 {
+        raylib.DrawLineEx(.{ x + w, y }, .{ x, y + h }, t, theme.rgba_to_rl(rgba));
+        return true;
+    }
+    if cp == 0x2572 {
+        raylib.DrawLineEx(.{ x, y }, .{ x + w, y + h }, t, theme.rgba_to_rl(rgba));
+        return true;
+    }
+    if cp == 0x2573 {
+        col := theme.rgba_to_rl(rgba);
+        raylib.DrawLineEx(.{ x, y }, .{ x + w, y + h }, t, col);
+        raylib.DrawLineEx(.{ x + w, y }, .{ x, y + h }, t, col);
+        return true;
+    }
+    if cp == 0x256D {
+        stroke_v(mx, y + h + pad, y + h * 0.75f, t, rgba);
+        stroke_quad(mx, y + h * 0.75f, mx, my, x + w * 0.75f, my, t, rgba);
+        stroke_h(x + w * 0.75f, x + w + pad, my, t, rgba);
+        return true;
+    }
+    if cp == 0x256E {
+        stroke_v(mx, y + h + pad, y + h * 0.75f, t, rgba);
+        stroke_quad(mx, y + h * 0.75f, mx, my, x + w * 0.25f, my, t, rgba);
+        stroke_h(x - pad, x + w * 0.25f, my, t, rgba);
+        return true;
+    }
+    if cp == 0x256F {
+        stroke_v(mx, y - pad, y + h * 0.25f, t, rgba);
+        stroke_quad(mx, y + h * 0.25f, mx, my, x + w * 0.25f, my, t, rgba);
+        stroke_h(x - pad, x + w * 0.25f, my, t, rgba);
+        return true;
+    }
+    if cp == 0x2570 {
+        stroke_v(mx, y - pad, y + h * 0.25f, t, rgba);
+        stroke_quad(mx, y + h * 0.25f, mx, my, x + w * 0.75f, my, t, rgba);
+        stroke_h(x + w * 0.75f, x + w + pad, my, t, rgba);
+        return true;
+    }
+
+    mask, heavy, double, known := box_mask(cp);
+    if !known do return false;
+    thick := t;
+    if heavy do thick = t + 1.0f;
+    if double {
+        gap := thick + 1.0f;
+        if (mask & 1) != 0 do stroke_h(x - pad, mx, my - gap * 0.5f, thick, rgba);
+        if (mask & 1) != 0 do stroke_h(x - pad, mx, my + gap * 0.5f, thick, rgba);
+        if (mask & 2) != 0 do stroke_h(mx, x + w + pad, my - gap * 0.5f, thick, rgba);
+        if (mask & 2) != 0 do stroke_h(mx, x + w + pad, my + gap * 0.5f, thick, rgba);
+        if (mask & 4) != 0 do stroke_v(mx - gap * 0.5f, y - pad, my, thick, rgba);
+        if (mask & 4) != 0 do stroke_v(mx + gap * 0.5f, y - pad, my, thick, rgba);
+        if (mask & 8) != 0 do stroke_v(mx - gap * 0.5f, my, y + h + pad, thick, rgba);
+        if (mask & 8) != 0 do stroke_v(mx + gap * 0.5f, my, y + h + pad, thick, rgba);
+        return true;
+    }
+    if (mask & 1) != 0 do stroke_h(x - pad, mx, my, thick, rgba);
+    if (mask & 2) != 0 do stroke_h(mx, x + w + pad, my, thick, rgba);
+    if (mask & 4) != 0 do stroke_v(mx, y - pad, my, thick, rgba);
+    if (mask & 8) != 0 do stroke_v(mx, my, y + h + pad, thick, rgba);
+    return true;
+}
+
+// Paint one session into the current plugin pane. x/y/w/h are pane-local.
+term_draw_grid :: (handle: u32, x, y, w, h: f32) {
+    if handle == 0 || w < 8.0 || h < 8.0 do return;
+    if ui.g_ui.headless do return;
+
+    fs := settings.g_settings.editor_font_size;
+    if fs < 8.0 do fs = 8.0;
+    cw, chm := theme.measure_term_text("M", fs);
+    if cw < 4.0 do cw = fs * 0.6f;
+    // Cell height is the glyph em, not the editor's line-spacing factor.
+    // Box-drawing glyphs are stretched to this box so vertical rules meet.
+    ch := chm;
+    if ch < fs * 0.9f do ch = fs;
+    cw = cast(f32) cast(i32) (cw + 0.5f);
+    ch = cast(f32) cast(i32) (ch + 0.5f);
+    if cw < 4.0 do cw = 8.0;
+    if ch < 8.0 do ch = 16.0;
+
+    cols := cast(i32) (w / cw);
+    rows := cast(i32) (h / ch);
+    if cols < 2 do cols = 2;
+    if rows < 2 do rows = 2;
+    if cols > 500 do cols = 500;
+    if rows > 200 do rows = 200;
+    native_term_resize(handle, cols, rows, cast(i32) (cw + 0.5f), cast(i32) (ch + 0.5f));
+
+    gx := ui.g_ui.origin_x + x;
+    gy := ui.g_ui.origin_y + y;
+    local_x := ui.g_ui.mouse_x - gx;
+    local_y := ui.g_ui.mouse_y - gy;
+    inside := ui.g_ui.hovered && local_x >= 0.0 && local_y >= 0.0 && local_x < w && local_y < h;
+    fl := 0;
+    if inside do fl |= 1;
+    if ui.g_ui.focused do fl |= 2;
+
+    down := 0;
+    pressed := 0;
+    released := 0;
+    if raylib.IsMouseButtonDown(.LEFT) do down |= 1;
+    if raylib.IsMouseButtonDown(.RIGHT) do down |= 2;
+    if raylib.IsMouseButtonDown(.MIDDLE) do down |= 4;
+    if raylib.IsMouseButtonPressed(.LEFT) do pressed |= 1;
+    if raylib.IsMouseButtonPressed(.RIGHT) do pressed |= 2;
+    if raylib.IsMouseButtonPressed(.MIDDLE) do pressed |= 4;
+    if raylib.IsMouseButtonReleased(.LEFT) do released |= 1;
+    if raylib.IsMouseButtonReleased(.RIGHT) do released |= 2;
+    if raylib.IsMouseButtonReleased(.MIDDLE) do released |= 4;
+
+    wheel := 0;
+    if inside {
+        wy := raylib.GetMouseWheelMove();
+        if wy > 0.2 do wheel = 1;
+        elseif wy < -0.2 do wheel = -1;
+    }
+    mods := 0;
+    if raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT) do mods |= 1;
+    if raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL) do mods |= 2;
+    if raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT) do mods |= 4;
+
+    native_term_pointer(
+        handle,
+        cast(i32) local_x, cast(i32) local_y,
+        cast(i32) (cw + 0.5f), cast(i32) (ch + 0.5f),
+        cast(i32) w, cast(i32) h,
+        down, pressed, released, wheel, mods, fl
+    );
+
+    apply_term_theme(handle);
+
+    info: TermInfo;
+    if native_term_info(handle, &info) != 0 do return;
+    if info.cols == 0 || info.rows == 0 do return;
+    count := cast(i32) (info.cols * info.rows);
+    if count <= 0 || count > 500 * 200 do return;
+    cells := make([] TermCell, count, context.temp_allocator);
+    got := native_term_cells(handle, cells.data, cells.count);
+    if got < count do count = got;
+    if count < 0 do return;
+
+    ui.ui_push_clip(x, y, w, h);
+    theme.draw_rect(gx, gy, w, h, info.bg, 0.0);
+
+    i := 0;
+    while i < count {
+        cell := &cells[i];
+        col := i % cast(i32) info.cols;
+        row := i / cast(i32) info.cols;
+        if (cell.flags & CELL_SPACER) != 0 {
+            i += 1;
+            continue;
+        }
+        span := 2.0f if (cell.flags & CELL_WIDE) != 0 else 1.0f;
+        cx := gx + cast(f32) col * cw;
+        cy := gy + cast(f32) row * ch;
+        fg := cell.fg;
+        bg := cell.bg;
+        if (cell.flags & CELL_INVERSE) != 0 {
+            swap := fg;
+            fg = bg;
+            bg = swap;
+        }
+        if (cell.flags & CELL_SELECTED) != 0 do bg = theme.get_color(.BgSelection);
+        if bg != info.bg {
+            theme.draw_rect(cx, cy, cw * span + 1.0f, ch + 1.0f, bg, 0.0);
+        }
+        if (cell.flags & CELL_INVISIBLE) == 0 && cell.utf8_len > 0 {
+            cp, n := utf8_cp(cell);
+            stroked := false;
+            if n == cast(i32) cell.utf8_len {
+                stroked = draw_box(cx, cy, cw * span, ch, cp, fg, fs);
+            }
+            if !stroked {
+                theme.draw_term_text(cx, cy, cell_str(cell), fs, fg);
+                if (cell.flags & CELL_BOLD) != 0 {
+                    theme.draw_term_text(cx + 0.7f, cy, cell_str(cell), fs, fg);
+                }
+            }
+        }
+        if (cell.flags & CELL_UNDERLINE) != 0 {
+            theme.draw_rect(cx, cy + ch - 2.0f, cw * span, 1.0f, fg, 0.0);
+        }
+        if (cell.flags & CELL_STRIKE) != 0 {
+            theme.draw_rect(cx, cy + ch * 0.55f, cw * span, 1.0f, fg, 0.0);
+        }
+        i += 1;
+    }
+
+    show_cursor := info.cursor_visible != 0;
+    if show_cursor && info.cursor_blink != 0 && term_blink_phase() == 0 do show_cursor = false;
+    if show_cursor && info.cursor_x < info.cols && info.cursor_y < info.rows {
+        cx := gx + cast(f32) info.cursor_x * cw;
+        cy := gy + cast(f32) info.cursor_y * ch;
+        theme.draw_rect(cx, cy, 2.0f, ch, info.cursor_color, 0.0);
+    }
+    ui.ui_pop_clip();
+}

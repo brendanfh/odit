@@ -28,6 +28,7 @@
 #load "./editor/gif_cache.onyx"
 #load "./editor/nav_history.onyx"
 #load "./editor/view.onyx"
+#load "./terminal/term.onyx"
 #load "./plugin/loader.onyx"
 #load "./plugin/host_abi.onyx"
 
@@ -42,6 +43,7 @@ use odit.lsp
 use odit.ui
 use odit.editor
 use odit.plugin
+use odit.terminal
 
 AppState :: struct {
     workspace_root:   str;
@@ -176,6 +178,10 @@ close_plugin_window :: (wid: u32) {
             if g_app.window_mgr.focused_window_id == wid {
                 g_app.window_mgr.focused_window_id = 0;
             }
+            if plugin.g_host_ctx.raw_key_window == wid {
+                plugin.g_host_ctx.raw_key_window = 0;
+                plugin.g_host_ctx.raw_key_term = 0;
+            }
             wm.wm_notify(&g_app.window_mgr, 1, "Closed plugin window");
             return;
         }
@@ -253,6 +259,7 @@ register_builtin_commands :: () {
     ui.palette_register(&g_app.palette, "debug.step_into",      "Debug: Step Into",                       "F11",      0);
     ui.palette_register(&g_app.palette, "debug.step_out",       "Debug: Step Out",                        "Shift+F11", 0);
     ui.palette_register(&g_app.palette, "debug.stop",           "Debug: Stop Session",                    "Shift+F5", 0);
+    ui.palette_register(&g_app.palette, "terminal.toggle",      "Terminal: Toggle Terminal",              "Ctrl+`",   0);
 }
 
 apply_live_settings :: () {
@@ -266,6 +273,42 @@ adjust_font_size :: (delta: f32) {
     apply_live_settings();
     settings.settings_save();
     wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Font size: {}px", cast(i32) settings.g_settings.editor_font_size));
+}
+
+find_terminal_window :: () -> u32 {
+    for &pane in g_app.window_mgr.panes {
+        if str.equal(pane.plugin_id, "odit.terminal") do return pane.window_id;
+    }
+    return 0;
+}
+
+toggle_terminal :: () {
+    wid := find_terminal_window();
+    if wid != 0 && g_app.window_mgr.focused_window_id == wid {
+        g_app.window_mgr.focused_window_id = 0;
+        return;
+    }
+    if wid != 0 {
+        g_app.window_mgr.focused_window_id = wid;
+        wm.wm_bring_to_front(&g_app.window_mgr, wid);
+        return;
+    }
+    path := resolve_plugin_wasm("terminal.wasm", context.temp_allocator);
+    opened := 0;
+    if path.count > 0 do opened = spawn_plugin_from_wasm(path);
+    if opened > 0 {
+        g_app.window_mgr.focused_window_id = opened;
+        wm.wm_bring_to_front(&g_app.window_mgr, opened);
+        if !g_app.headless_test do wm.wm_save_layout(&g_app.window_mgr);
+    } else {
+        wm.wm_notify(&g_app.window_mgr, 3, "Failed to open terminal.wasm");
+    }
+}
+
+terminal_raw_active :: (overlay_open: bool) -> bool {
+    if overlay_open do return false;
+    if plugin.g_host_ctx.raw_key_term == 0 do return false;
+    return g_app.window_mgr.focused_window_id == plugin.g_host_ctx.raw_key_window;
 }
 
 execute_command :: (cmd: &ui.CommandEntry) {
@@ -428,6 +471,8 @@ execute_command :: (cmd: &ui.CommandEntry) {
     } elseif str.equal(cmd.id, "debug.stop") {
         services.dbg_command(.Stop, g_app.ed.buf.version);
         wm.wm_notify(&g_app.window_mgr, 1, "Debugger stopped");
+    } elseif str.equal(cmd.id, "terminal.toggle") {
+        toggle_terminal();
     } elseif str.starts_with(cmd.id, "plugin.spawn.") {
         fname := cmd.id["plugin.spawn.".count .. cmd.id.count];
         wasm_path := resolve_plugin_wasm(fname, context.temp_allocator);
@@ -1239,7 +1284,9 @@ main :: (args: [] cstr) {
         screen_h := cast(f32) raylib.GetScreenHeight();
         ctrl := raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL);
         alt  := raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT);
+        shift := raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT);
         nav_blocked := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
+        raw_keys := terminal_raw_active(nav_blocked);
 
         // Non-blocking Onyx LSP poll every wakeup (pipes drain even when we do not draw).
         lsp_visual := false;
@@ -1284,14 +1331,20 @@ main :: (args: [] cstr) {
             lsp_visual = true;
         }
 
-        // Global shortcuts: Ctrl+P Palette, Ctrl+O Fuzzy File Finder, Ctrl+, Settings, F8 Next Diag,
-        // Ctrl+=/+/- /0 Zoom, Ctrl+Tab focus, Alt+Left/Right jump history
+        // Ctrl+P, Ctrl+Tab, and Ctrl+` stay with the IDE. A focused terminal
+        // takes every other key, including Ctrl+C, Ctrl+F, and the F-keys.
         if ctrl && raylib.IsKeyPressed(.P) {
             g_app.settings_view.open = false;
             ui.finder_close(&g_app.file_finder);
             close_find();
             if g_app.palette.open do ui.palette_close(&g_app.palette);
             else do ui.palette_open(&g_app.palette);
+        } elseif !g_app.palette.open && !g_app.file_finder.open && !g_app.settings_view.open && ctrl && raylib.IsKeyPressed(.TAB) {
+            wm.wm_cycle_focus(&g_app.window_mgr);
+        } elseif !nav_blocked && ctrl && !shift && !alt && raylib.IsKeyPressed(.GRAVE) {
+            toggle_terminal();
+        } elseif raw_keys {
+            terminal.term_feed_keys(plugin.g_host_ctx.raw_key_term);
         } elseif ctrl && raylib.IsKeyPressed(.O) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
@@ -1320,7 +1373,6 @@ main :: (args: [] cstr) {
             added := services.dbg_toggle_breakpoint(g_app.ed.buf.path, ln);
             wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at {}:{}", "Set" if added != 0 else "Removed", g_app.ed.buf.path, ln));
         } elseif raylib.IsKeyPressed(.F5) {
-            shift := raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT);
             if shift {
                 services.dbg_command(.Stop, g_app.ed.buf.version);
                 wm.wm_notify(&g_app.window_mgr, 1, "Debugger stopped");
@@ -1339,7 +1391,6 @@ main :: (args: [] cstr) {
         } elseif raylib.IsKeyPressed(.F10) && services.g_dbg.status == .Paused {
             services.dbg_command(.StepOver, g_app.ed.buf.version);
         } elseif raylib.IsKeyPressed(.F11) && services.g_dbg.status == .Paused {
-            shift := raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT);
             if shift do services.dbg_command(.StepOut, g_app.ed.buf.version);
             else     do services.dbg_command(.StepInto, g_app.ed.buf.version);
         } elseif ctrl && (raylib.IsKeyPressed(.EQUAL) || raylib.IsKeyPressed(.KP_ADD)) {
@@ -1351,8 +1402,6 @@ main :: (args: [] cstr) {
             apply_live_settings();
             settings.settings_save();
             wm.wm_notify(&g_app.window_mgr, 1, "Font size reset to 18px");
-        } elseif !g_app.palette.open && !g_app.file_finder.open && !g_app.settings_view.open && ctrl && raylib.IsKeyPressed(.TAB) {
-            wm.wm_cycle_focus(&g_app.window_mgr);
         } elseif !nav_blocked && alt && !ctrl && (raylib.IsKeyPressed(.LEFT) || raylib.IsKeyPressedRepeat(.LEFT)) {
             navigate_history(false);
         } elseif !nav_blocked && alt && !ctrl && (raylib.IsKeyPressed(.RIGHT) || raylib.IsKeyPressedRepeat(.RIGHT)) {
@@ -1381,7 +1430,11 @@ main :: (args: [] cstr) {
                                 wm.wm_point_over_floating(&g_app.window_mgr, mpos.x, mpos.y);
 
         // Caret blink and plugin GIF timers advance even when this wakeup does not draw.
+        term_blink_before := terminal.term_blink_phase();
+        terminal.term_tick(dt);
         ui_anim_advanced := ui.ui_tick(dt);
+        term_io := terminal.term_pump_io();
+        terminal.term_sync_clipboard();
 
         // Update core code editor
         ed_ev := editor.editor_update(&g_app.ed, g_app.window_mgr.editor_content, editor_focused, dt, editor_mouse_blocked, &g_app.lsp_client);
@@ -1450,12 +1503,13 @@ main :: (args: [] cstr) {
         toast_edge := (toast_before > 0.0f && toast_now <= 0.0f) || (toast_before <= 0.0f && toast_now > 0.0f);
         mpos_now := raylib.GetMousePosition();
 
-        visual := must_present || spawned_plugin || dbg_visual || lsp_visual || toast_edge || ui_anim_advanced || ed_ev.gif_advanced;
+        visual := must_present || spawned_plugin || dbg_visual || lsp_visual || toast_edge || ui_anim_advanced || ed_ev.gif_advanced || term_io;
         must_present = false;
         if pointer_or_key_dirty(prev_mouse_x, prev_mouse_y) do visual = true;
         if wm.wm_is_busy(&g_app.window_mgr) do visual = true;
         if g_app.ed.mouse_selecting && raylib.IsMouseButtonDown(.LEFT) do visual = true;
         if editor_focused && ed_blink_before != blink_phase(g_app.ed.blink_timer) do visual = true;
+        if terminal_raw_active(overlay_now) && term_blink_before != terminal.term_blink_phase() do visual = true;
         if ui.ui_has_focused_input() && ui_blink_before != blink_phase(ui.g_ui.blink_timer) do visual = true;
         if hover_before != g_app.lsp_client.hover_visible || comp_before != g_app.lsp_client.comp_open do visual = true;
         if scroll_x_before != g_app.ed.scroll_x || scroll_y_before != g_app.ed.scroll_y do visual = true;
@@ -1528,7 +1582,7 @@ main :: (args: [] cstr) {
         editor.editor_draw(&g_app.ed, g_app.window_mgr.editor_content, editor_focused, &g_app.lsp_client);
 
         // Prepare plugin UI frame input & render docked panes first, then z-sorted floating panes
-        capture_plugin_keys := !overlay_open && g_app.window_mgr.focused_window_id > 0;
+        capture_plugin_keys := !overlay_open && g_app.window_mgr.focused_window_id > 0 && !terminal_raw_active(overlay_open);
         ui.ui_begin_frame(dt, capture_plugin_keys);
 
         mdown: u32 = 0;
@@ -1550,6 +1604,7 @@ main :: (args: [] cstr) {
         if raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT) do kmods |= cast(u32) abi.KeyMod.Shift;
         if ctrl                                                            do kmods |= cast(u32) abi.KeyMod.Ctrl;
         if raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT)     do kmods |= cast(u32) abi.KeyMod.Alt;
+        if raylib.IsKeyDown(.LEFT_SUPER) || raylib.IsKeyDown(.RIGHT_SUPER) do kmods |= cast(u32) abi.KeyMod.Super;
 
         hovered_wid: u32 = 0xFFFFFFFF;
         if !overlay_open && !wm.wm_is_busy(&g_app.window_mgr) {
@@ -1658,6 +1713,7 @@ main :: (args: [] cstr) {
             sleep_for := 1.0 / cast(f64) fps;
             sleep_for = min_f64(sleep_for, next_safety_tick - raylib.GetTime());
             if editor_focused do sleep_for = min_f64(sleep_for, seconds_until_blink(g_app.ed.blink_timer));
+            if terminal_raw_active(overlay_now) do sleep_for = min_f64(sleep_for, seconds_until_blink(terminal.term_blink_timer()));
             if ui.ui_has_focused_input() do sleep_for = min_f64(sleep_for, seconds_until_blink(ui.g_ui.blink_timer));
             if g_app.window_mgr.toast_timer > 0.0f {
                 sleep_for = min_f64(sleep_for, cast(f64) g_app.window_mgr.toast_timer);
@@ -1665,7 +1721,13 @@ main :: (args: [] cstr) {
             sleep_for = min_f64(sleep_for, cast(f64) editor.gif_cache_next_frame_in());
             sleep_for = min_f64(sleep_for, cast(f64) ui.ui_next_anim_in());
             if sleep_for < 0.001 do sleep_for = 0.001;
-            raylib.WaitTime(sleep_for);
+            if terminal.term_session_count() > 0 {
+                ms := cast(i32) (sleep_for * 1000.0);
+                if ms < 1 do ms = 1;
+                terminal.term_wait_ms(ms);
+            } else {
+                raylib.WaitTime(sleep_for);
+            }
             raylib.PollInputEvents();
         }
     }

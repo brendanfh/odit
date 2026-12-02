@@ -15,7 +15,7 @@ use odit.abi
 use odit.sdk
 
 STATE_FILE     :: ".odit/aoc_state.json"
-XMAS_CHIME_WAV :: #file_contents "xmas_chime.wav"
+// XMAS_CHIME_WAV :: #file_contents "xmas_chime.wav"
 
 RunSlot :: struct {
     should:   str;
@@ -131,7 +131,7 @@ init :: (self: &AocPlugin, window_id: u32) -> i32 {
     sdk.register_command("aoc.paste_test_p2",   "AoC: Paste Clipboard to Test Input (Part 2)", "");
     sdk.register_command("aoc.paste_real",      "AoC: Paste Clipboard to Real Input", "");
     sdk.register_setting("aoc.sound_volume",    "AoC: Completion Sound Volume", .Float, "0.7");
-    self.xmas_sfx = sdk.audio_load_memory(XMAS_CHIME_WAV, "wav");
+    // self.xmas_sfx = sdk.audio_load_memory(XMAS_CHIME_WAV, "wav");
 
     if !load_state(self) {
         add_day_record(self, 1);

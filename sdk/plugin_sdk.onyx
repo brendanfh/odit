@@ -570,6 +570,54 @@ open_url :: (url: str) -> bool {
     return abi.host_open_url(cast(u32) url.data, cast(u32) url.count) >= 0;
 }
 
+/// `raw` is true while this pane should receive keys instead of the editor.
+/// `term_handle` is the session from `term_spawn` (ignored when raw is false).
+set_key_mode :: (raw: bool, term_handle: u32) {
+    abi.host_set_key_mode(1 if raw else 0, term_handle);
+}
+
+term_spawn :: (cwd: str, shell: str, cols: u32, rows: u32) -> u32 {
+    return abi.term_spawn(
+        cast(u32) cwd.data, cast(u32) cwd.count,
+        cast(u32) shell.data, cast(u32) shell.count,
+        cols, rows,
+    );
+}
+
+term_resize :: (handle: u32, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> i32 {
+    return abi.term_resize(handle, cols, rows, cell_w, cell_h);
+}
+
+term_poll :: (handle: u32) -> (state: u32, exit_code: i32) {
+    code: i32 = 0;
+    st := abi.term_poll(handle, cast(u32) &code);
+    return st, code;
+}
+
+term_kill :: (handle: u32) -> i32 {
+    return abi.term_kill(handle);
+}
+
+term_paste :: (handle: u32, text: str) -> i32 {
+    if handle == 0 || text.count <= 0 do return 0;
+    return abi.term_paste(handle, cast(u32) text.data, cast(u32) text.count);
+}
+
+term_draw :: (handle: u32, x, y, w, h: f32) {
+    if handle == 0 do return;
+    abi.term_draw(handle, x, y, w, h);
+}
+
+term_title :: (handle: u32, allocator := context.temp_allocator) -> str {
+    if handle == 0 do return "";
+    needed := abi.term_title(handle, 0, 0);
+    if needed <= 0 do return "";
+    buf := make([] u8, needed, allocator);
+    got := abi.term_title(handle, cast(u32) buf.data, cast(u32) buf.count);
+    if got <= 0 do return "";
+    return buf[0 .. got];
+}
+
 // ---- Plugin-Scoped Global Storage (`~/.config/odit/plugin_data/<plugin_id>/`) ----
 
 storage_read :: (key: str, allocator := context.temp_allocator) -> str {

@@ -4,3 +4,4 @@ bin
 build
 .odit
 odit-layout.json
+third_party/ghostty-vt/

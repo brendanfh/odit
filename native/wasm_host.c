@@ -13,6 +13,7 @@
 
 #define ONYX_LIBRARY_NAME odit_wasm_host
 #include <onyx_library.h>
+#include "terminal.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -335,6 +336,16 @@ static const HostOpSpec g_host_ops[] = {
     { "debug_get_state",             94 },
     { "ui_texture_load_memory",      95 },
     { "ui_table_get_row_y",          96 },
+
+    // F. Embedded terminal
+    { "host_set_key_mode",          100 },
+    { "term_spawn",                 101 },
+    { "term_resize",                102 },
+    { "term_poll",                  103 },
+    { "term_kill",                  104 },
+    { "term_paste",                 105 },
+    { "term_draw",                  106 },
+    { "term_title",                 107 },
 
     { NULL, 0 }
 };
@@ -1385,6 +1396,143 @@ ONYX_DEF(native_dbg_close, (), ()) {
     return NULL;
 }
 
+// --- Terminal sessions (libghostty-vt + PTY) ---
+
+ONYX_DEF(native_term_spawn, (PTR, INT, PTR, INT, INT, INT), (INT)) {
+    const char *cwd = (const char *)ONYX_PTR(params->data[0].of.i32);
+    int cwd_len = params->data[1].of.i32;
+    const char *shell = (const char *)ONYX_PTR(params->data[2].of.i32);
+    int shell_len = params->data[3].of.i32;
+    int cols = params->data[4].of.i32;
+    int rows = params->data[5].of.i32;
+    results->data[0] = WASM_I32_VAL((int32_t)odit_term_spawn(cwd, cwd_len, shell, shell_len, cols, rows));
+    return NULL;
+}
+
+ONYX_DEF(native_term_set_colors, (INT, PTR, INT), (INT)) {
+    const uint32_t *rgba = (const uint32_t *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_set_colors((uint32_t)params->data[0].of.i32, rgba, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_resize, (INT, INT, INT, INT, INT), (INT)) {
+    int rc = odit_term_resize(
+        (uint32_t)params->data[0].of.i32,
+        params->data[1].of.i32,
+        params->data[2].of.i32,
+        params->data[3].of.i32,
+        params->data[4].of.i32);
+    results->data[0] = WASM_I32_VAL(rc);
+    return NULL;
+}
+
+ONYX_DEF(native_term_kill, (INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_term_kill((uint32_t)params->data[0].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_poll, (INT, PTR), (INT)) {
+    int32_t *out_exit = (int32_t *)ONYX_PTR(params->data[1].of.i32);
+    uint32_t st = odit_term_poll((uint32_t)params->data[0].of.i32, out_exit);
+    results->data[0] = WASM_I32_VAL((int32_t)st);
+    return NULL;
+}
+
+ONYX_DEF(native_term_paste, (INT, PTR, INT), (INT)) {
+    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_paste((uint32_t)params->data[0].of.i32, text, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_write, (INT, PTR, INT), (INT)) {
+    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_write((uint32_t)params->data[0].of.i32, text, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_key, (INT, INT, INT, INT, PTR, INT), (INT)) {
+    const uint8_t *utf8 = (const uint8_t *)ONYX_PTR(params->data[4].of.i32);
+    int rc = odit_term_key(
+        (uint32_t)params->data[0].of.i32,
+        params->data[1].of.i32,
+        params->data[2].of.i32,
+        params->data[3].of.i32,
+        utf8,
+        params->data[5].of.i32);
+    results->data[0] = WASM_I32_VAL(rc);
+    return NULL;
+}
+
+ONYX_DEF(native_term_pointer, (INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT), (INT)) {
+    int rc = odit_term_pointer(
+        (uint32_t)params->data[0].of.i32,
+        params->data[1].of.i32,
+        params->data[2].of.i32,
+        params->data[3].of.i32,
+        params->data[4].of.i32,
+        params->data[5].of.i32,
+        params->data[6].of.i32,
+        params->data[7].of.i32,
+        params->data[8].of.i32,
+        params->data[9].of.i32,
+        params->data[10].of.i32,
+        params->data[11].of.i32,
+        params->data[12].of.i32);
+    results->data[0] = WASM_I32_VAL(rc);
+    return NULL;
+}
+
+ONYX_DEF(native_term_info, (INT, PTR), (INT)) {
+    OditTermInfo *out = (OditTermInfo *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_info((uint32_t)params->data[0].of.i32, out));
+    return NULL;
+}
+
+ONYX_DEF(native_term_cells, (INT, PTR, INT), (INT)) {
+    OditTermCell *out = (OditTermCell *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_cells((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_title, (INT, PTR, INT), (INT)) {
+    char *out = (char *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_title((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_copy, (INT, PTR, INT), (INT)) {
+    char *out = (char *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_copy((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_pump, (), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_term_pump());
+    return NULL;
+}
+
+ONYX_DEF(native_term_count, (), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_term_count());
+    return NULL;
+}
+
+ONYX_DEF(native_term_wait, (INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_term_wait(params->data[0].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_term_set_clipboard, (PTR, INT), ()) {
+    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[0].of.i32);
+    odit_term_set_clipboard(text, params->data[1].of.i32);
+    return NULL;
+}
+
+ONYX_DEF(native_term_take_clipboard, (PTR, INT), (INT)) {
+    char *out = (char *)ONYX_PTR(params->data[0].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_term_take_clipboard(out, params->data[1].of.i32));
+    return NULL;
+}
+
 ONYX_LIBRARY {
     ONYX_FUNC(wasm_host_init)
     ONYX_FUNC(wasm_host_last_error)
@@ -1411,5 +1559,23 @@ ONYX_LIBRARY {
     ONYX_FUNC(native_dbg_read)
     ONYX_FUNC(native_dbg_write)
     ONYX_FUNC(native_dbg_close)
+    ONYX_FUNC(native_term_spawn)
+    ONYX_FUNC(native_term_set_colors)
+    ONYX_FUNC(native_term_resize)
+    ONYX_FUNC(native_term_kill)
+    ONYX_FUNC(native_term_poll)
+    ONYX_FUNC(native_term_paste)
+    ONYX_FUNC(native_term_write)
+    ONYX_FUNC(native_term_key)
+    ONYX_FUNC(native_term_pointer)
+    ONYX_FUNC(native_term_info)
+    ONYX_FUNC(native_term_cells)
+    ONYX_FUNC(native_term_title)
+    ONYX_FUNC(native_term_copy)
+    ONYX_FUNC(native_term_pump)
+    ONYX_FUNC(native_term_count)
+    ONYX_FUNC(native_term_wait)
+    ONYX_FUNC(native_term_set_clipboard)
+    ONYX_FUNC(native_term_take_clipboard)
     NULL
 };

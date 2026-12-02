@@ -18,6 +18,7 @@ use odit.wm
 use odit.editor
 use odit.lsp
 use odit.services
+use odit.terminal
 
 HostContext :: struct {
     workspace_root:    str;
@@ -29,6 +30,8 @@ HostContext :: struct {
     pending_cmd_id:    str;
     file_opened_dirty: bool;
     redraw_requested:  bool; // host_request_redraw(); consumed by the frame loop
+    raw_key_window:    u32;  // pane that asked to own the keyboard
+    raw_key_term:      u32;  // terminal session handle bound to that pane
 }
 
 g_host_ctx: HostContext;
@@ -988,6 +991,64 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
 
         case 96 { // ui_table_get_row_y() -> f32
             ret_f32(ui.ui_table_get_row_y());
+        }
+
+        case 100 { // host_set_key_mode(mode, term_handle)
+            mode := arg_u32(0);
+            th := arg_u32(1);
+            wid: u32 = 0;
+            if pane := wm.wm_find_pane_by_handle(g_host_ctx.window_mgr, handle); pane != null {
+                wid = pane.window_id;
+            }
+            if mode != 0 && th != 0 {
+                g_host_ctx.raw_key_window = wid;
+                g_host_ctx.raw_key_term = th;
+            } elseif g_host_ctx.raw_key_window == wid {
+                g_host_ctx.raw_key_window = 0;
+                g_host_ctx.raw_key_term = 0;
+            }
+        }
+
+        case 101 { // term_spawn(cwd..., shell..., cols, rows) -> handle
+            cwd := guest_read_str(handle, arg_u32(0), arg_u32(1));
+            shell := guest_read_str(handle, arg_u32(2), arg_u32(3));
+            cols := cast(i32) arg_u32(4);
+            rows := cast(i32) arg_u32(5);
+            ret_u32(terminal.term_spawn(cwd, shell, cols, rows));
+        }
+
+        case 102 { // term_resize(handle, cols, rows, cell_w, cell_h) -> i32
+            ret_i32(terminal.native_term_resize(arg_u32(0), cast(i32) arg_u32(1), cast(i32) arg_u32(2), cast(i32) arg_u32(3), cast(i32) arg_u32(4)));
+        }
+
+        case 103 { // term_poll(handle, out_exit_ptr) -> state
+            code: i32 = 0;
+            st := terminal.native_term_poll(arg_u32(0), &code);
+            out_ptr := arg_u32(1);
+            if out_ptr != 0 do wasm_plugin_mem_write(handle, out_ptr, &code, 4);
+            ret_u32(st);
+        }
+
+        case 104 { // term_kill(handle) -> i32
+            ret_i32(terminal.term_kill(arg_u32(0)));
+        }
+
+        case 105 { // term_paste(handle, text..., ) -> i32
+            txt := guest_read_str(handle, arg_u32(1), arg_u32(2));
+            if txt.count <= 0 {
+                ret_i32(0);
+            } else {
+                ret_i32(terminal.native_term_paste(arg_u32(0), txt.data, txt.count));
+            }
+        }
+
+        case 106 { // term_draw(handle, x, y, w, h)
+            terminal.term_draw_grid(arg_u32(0), arg_f32(1), arg_f32(2), arg_f32(3), arg_f32(4));
+        }
+
+        case 107 { // term_title(handle, out_ptr, out_cap) -> i32
+            title := terminal.term_title(arg_u32(0));
+            ret_i32(guest_write_out(handle, title, arg_u32(1), arg_u32(2)));
         }
 
         case _ {
