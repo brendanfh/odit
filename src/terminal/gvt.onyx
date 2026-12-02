@@ -1,0 +1,1414 @@
+package odit.terminal
+
+// libghostty-vt, linked as a relocatable wasm object. The PTY stays in C.
+
+use core {*}
+use core { cptr }
+use raylib
+use odit.ui
+use odit.theme
+
+#object "./ghostty-vt.o" {
+    ghostty_wasm_alloc :: (n: u32) -> u32 ---
+    ghostty_wasm_free :: (p: u32, n: u32) -> void ---
+    ghostty_wasm_alloc_opaque :: () -> u32 ---
+    ghostty_wasm_free_opaque :: (p: u32) -> void ---
+    ghostty_wasm_take_opaque :: (p: u32) -> u32 ---
+    ghostty_free :: (alloc: u32, ptr: u32, len: u32) -> void ---
+    ghostty_terminal_new :: (alloc: u32, slot: u32, cols: u32, rows: u32) -> u32 ---
+    ghostty_terminal_free :: (t: u32) -> void ---
+    ghostty_terminal_set :: (t: u32, opt: u32, value: u32) -> u32 ---
+    ghostty_terminal_get :: (t: u32, kind: u32, out: u32) -> u32 ---
+    ghostty_terminal_vt_write :: (t: u32, data: u32, n: u32) -> void ---
+    ghostty_terminal_resize :: (t: u32, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> u32 ---
+    ghostty_terminal_paste :: (t: u32, paste: u32, pasted: u32) -> u32 ---
+    ghostty_terminal_scroll_viewport :: (t: u32, scroll: u32) -> u32 ---
+    ghostty_render_state_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_render_state_free :: (r: u32) -> void ---
+    ghostty_render_state_update :: (r: u32, t: u32) -> u32 ---
+    ghostty_render_state_get :: (r: u32, kind: u32, out: u32) -> u32 ---
+    ghostty_render_state_row_iterator_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_render_state_row_iterator_free :: (it: u32) -> void ---
+    ghostty_render_state_row_iterator_next :: (it: u32) -> u32 ---
+    ghostty_render_state_row_get :: (it: u32, kind: u32, out: u32) -> u32 ---
+    ghostty_render_state_row_cells_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_render_state_row_cells_free :: (c: u32) -> void ---
+    ghostty_render_state_row_cells_next :: (c: u32) -> u32 ---
+    ghostty_render_state_row_cells_get :: (c: u32, kind: u32, out: u32) -> u32 ---
+    ghostty_cell_get :: (cell: u64, kind: u32, out: u32) -> u32 ---
+    ghostty_key_encoder_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_key_encoder_free :: (e: u32) -> void ---
+    ghostty_key_encoder_set_from_terminal :: (e: u32, t: u32) -> u32 ---
+    ghostty_key_encoder_set :: (e: u32, opt: u32, value: u32) -> u32 ---
+    ghostty_key_encoder_encode :: (e: u32, ev: u32, buf: u32, cap: u32, written: u32) -> u32 ---
+    ghostty_key_event_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_key_event_free :: (e: u32) -> void ---
+    ghostty_key_event_set_key :: (e: u32, key: u32) -> u32 ---
+    ghostty_key_event_set_action :: (e: u32, action: u32) -> u32 ---
+    ghostty_key_event_set_mods :: (e: u32, mods: u32) -> u32 ---
+    ghostty_key_event_set_utf8 :: (e: u32, text: u32) -> u32 ---
+    ghostty_key_event_set_unshifted_codepoint :: (e: u32, cp: u32) -> u32 ---
+    ghostty_key_event_set_consumed_mods :: (e: u32, mods: u32) -> u32 ---
+    ghostty_mouse_encoder_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_mouse_encoder_free :: (e: u32) -> void ---
+    ghostty_mouse_encoder_set_from_terminal :: (e: u32, t: u32) -> u32 ---
+    ghostty_mouse_encoder_set :: (e: u32, opt: u32, value: u32) -> u32 ---
+    ghostty_mouse_encoder_encode :: (e: u32, ev: u32, buf: u32, cap: u32, written: u32) -> u32 ---
+    ghostty_mouse_event_new :: (alloc: u32, slot: u32) -> u32 ---
+    ghostty_mouse_event_free :: (e: u32) -> void ---
+    ghostty_mouse_event_set_action :: (e: u32, action: u32) -> u32 ---
+    ghostty_mouse_event_set_button :: (e: u32, button: u32) -> u32 ---
+    ghostty_mouse_event_set_mods :: (e: u32, mods: u32) -> u32 ---
+    ghostty_mouse_event_set_position :: (e: u32, pos: u32) -> u32 ---
+    ghostty_formatter_terminal_new :: (alloc: u32, slot: u32, term: u32) -> u32 ---
+    ghostty_formatter_format_alloc :: (fmt: u32, alloc: u32, out_ptr: u32, out_len: u32) -> u32 ---
+    ghostty_formatter_free :: (fmt: u32) -> void ---
+}
+
+#foreign "odit_wasm_host" {
+    native_pty_open   :: (cwd: rawptr, cwd_len: i32, shell: rawptr, shell_len: i32, cols: i32, rows: i32) -> u32 ---
+    native_pty_write  :: (handle: u32, data: rawptr, len: i32) -> i32 ---
+    native_pty_read   :: (handle: u32, buf: rawptr, cap: i32) -> i32 ---
+    native_pty_resize :: (handle: u32, cols: i32, rows: i32, cell_w: i32, cell_h: i32) -> i32 ---
+    native_pty_close  :: (handle: u32) -> i32 ---
+    native_pty_state  :: (handle: u32, out_exit: rawptr) -> u32 ---
+    native_pty_wait   :: (timeout_ms: i32) -> i32 ---
+    native_pty_count  :: () -> i32 ---
+    native_clip_set   :: (text: rawptr, len: i32) -> void ---
+    native_clip_copy  :: (out: rawptr, cap: i32) -> i32 ---
+    native_osc_set    :: (text: rawptr, len: i32) -> void ---
+    native_osc_take   :: (out: rawptr, cap: i32) -> i32 ---
+}
+
+OPT_USERDATA          :: 1
+OPT_WRITE_PTY         :: 2
+OPT_BELL              :: 3
+OPT_TITLE             :: 6
+OPT_SIZE              :: 7
+OPT_COLOR_FG          :: 12
+OPT_COLOR_BG          :: 13
+OPT_COLOR_CURSOR      :: 14
+OPT_COLOR_PALETTE     :: 15
+OPT_CLIP_WRITE        :: 27
+OPT_CLIP_READ         :: 39
+
+DATA_CURSOR_X         :: 3
+DATA_CURSOR_Y         :: 4
+DATA_CURSOR_VISIBLE   :: 7
+DATA_MOUSE            :: 11
+DATA_TITLE            :: 12
+
+RS_COLS               :: 1
+RS_ROWS               :: 2
+RS_BG                 :: 5
+RS_FG                 :: 6
+RS_CURSOR_COLOR       :: 7
+RS_ROWS_ITER          :: 4
+RS_CURSOR_VISIBLE     :: 11
+RS_CURSOR_BLINK       :: 12
+RS_CURSOR_HAS         :: 14
+RS_CURSOR_X           :: 15
+RS_CURSOR_Y           :: 16
+
+ROW_CELLS             :: 3
+ROW_Y                 :: 6
+GVT_CELL_RAW          :: 1
+GVT_CELL_STYLE        :: 2
+GVT_CELL_UTF8         :: 9
+GVT_CELL_WIDE         :: 3
+
+MOD_SHIFT :: 1
+MOD_CTRL  :: 2
+MOD_ALT   :: 4
+MOD_SUPER :: 8
+
+Session :: struct {
+    live: i32;
+    term: u32;
+    term_slot: u32;
+    render: u32;
+    render_slot: u32;
+    rows_iter: u32;
+    rows_slot: u32;
+    row_cells: u32;
+    cells_slot: u32;
+    key_enc: u32;
+    key_enc_slot: u32;
+    key_ev: u32;
+    key_ev_slot: u32;
+    mouse_enc: u32;
+    mouse_enc_slot: u32;
+    mouse_ev: u32;
+    mouse_ev_slot: u32;
+    mouse_ready: i32;
+    cols: i32;
+    rows: i32;
+    cell_w: i32;
+    cell_h: i32;
+    bell: i32;
+    dirty: i32;
+    mouse_tracking: i32;
+    dragging: i32;
+    sel_on: i32;
+    sel_r0: i32;
+    sel_c0: i32;
+    sel_r1: i32;
+    sel_c1: i32;
+    last_click_r: i32;
+    last_click_c: i32;
+    last_click_s: f64;
+    title_len: i32;
+    title: [256] u8;
+    theme_ready: i32;
+    theme: [19] u32;
+}
+
+g_sessions: [8] Session;
+g_paste_ptr: u32;
+g_paste_len: i32;
+
+#local
+load_u8 :: (p: u32) -> u32 {
+    return cast(u32) (cast(&u8) p).*;
+}
+
+#local
+load_u16 :: (p: u32) -> u32 {
+    return load_u8(p) | (load_u8(p + 1) << 8);
+}
+
+#local
+load_u32 :: (p: u32) -> u32 {
+    return (cast(&u32) p).*;
+}
+
+#local
+load_u64 :: (p: u32) -> u64 {
+    return (cast(&u64) p).*;
+}
+
+#local
+store_u8 :: (p: u32, v: u32) {
+    (cast(&u8) p).* = cast(u8) v;
+}
+
+#local
+store_u16 :: (p: u32, v: u32) {
+    store_u8(p, v);
+    store_u8(p + 1, v >> 8);
+}
+
+#local
+store_u32 :: (p: u32, v: u32) {
+    (cast(&u32) p).* = v;
+}
+
+#local
+ptr_of :: (p: rawptr) -> u32 {
+    return cast(u32) p;
+}
+
+#local
+session_at :: (handle: u32) -> &Session {
+    return &g_sessions[cast(i32) handle - 1];
+}
+
+// A wasm function pointer is a table index. Onyx stores a procedure as that
+// index followed by a null closure, so writing those two words and
+// dereferencing a pointer to them produces a callable procedure.
+#local
+call_proc2 :: (fp: u32, a: u32, b: u32) {
+    buf: [2] u32;
+    buf[0] = fp;
+    buf[1] = 0;
+    (*cast(&(u32, u32) -> void) &buf[0])(a, b);
+}
+
+#local
+call_proc3 :: (fp: u32, a: u32, b: u32, c: u32) -> i32 {
+    buf: [2] u32;
+    buf[0] = fp;
+    buf[1] = 0;
+    return (*cast(&(u32, u32, u32) -> i32) &buf[0])(a, b, c);
+}
+
+#local
+bytes_eq :: (p: u32, text: str) -> bool {
+    if p == 0 do return false;
+    i := 0;
+    while i < text.count {
+        if load_u8(p + cast(u32) i) != cast(u32) text[i] do return false;
+        i += 1;
+    }
+    return true;
+}
+
+#local
+copy_bytes :: (dst: u32, src: u32, n: u32) {
+    i: u32 = 0;
+    while i < n {
+        store_u8(dst + i, load_u8(src + i));
+        i += 1;
+    }
+}
+
+#local
+open_pair :: (cols: u32, rows: u32) -> (handle: u32, slot: u32) {
+    slot = ghostty_wasm_alloc_opaque();
+    if slot == 0 do return 0, 0;
+    rc := ghostty_terminal_new(0, slot, cols, rows);
+    if rc != 0 {
+        ghostty_wasm_free_opaque(slot);
+        return 0, 0;
+    }
+    handle = ghostty_wasm_take_opaque(slot);
+    return handle, slot;
+}
+
+#local
+open_one :: () -> (handle: u32, slot: u32) {
+    slot = ghostty_wasm_alloc_opaque();
+    if slot == 0 do return 0, 0;
+    return 0, slot;
+}
+
+on_write :: (term: u32, ud: u32, data: u32, len: u32) {
+    if ud == 0 || data == 0 || len == 0 do return;
+    native_pty_write(ud, cast(rawptr) data, cast(i32) len);
+}
+
+on_bell :: (term: u32, ud: u32) {
+    if ud == 0 || ud > 8 do return;
+    session_at(ud).bell = 1;
+}
+
+on_title :: (term: u32, ud: u32) {
+    if ud == 0 || ud > 8 do return;
+    s := session_at(ud);
+    box: [8] u8;
+    if ghostty_terminal_get(term, DATA_TITLE, ptr_of(&box[0])) != 0 do return;
+    sp := load_u32(ptr_of(&box[0]));
+    n := load_u32(ptr_of(&box[4]));
+    if n > 255 do n = 255;
+    i: u32 = 0;
+    while i < n {
+        s.title[i] = cast(u8) load_u8(sp + i);
+        i += 1;
+    }
+    s.title_len = cast(i32) n;
+}
+
+on_size :: (term: u32, ud: u32, out: u32) -> i32 {
+    if ud == 0 || ud > 8 || out == 0 do return 0;
+    s := session_at(ud);
+    rows := s.rows;
+    cols := s.cols;
+    cw := s.cell_w;
+    ch := s.cell_h;
+    if rows < 1 do rows = 1;
+    if cols < 1 do cols = 1;
+    if cw < 1 do cw = 8;
+    if ch < 1 do ch = 16;
+    store_u16(out, cast(u32) rows);
+    store_u16(out + 2, cast(u32) cols);
+    store_u32(out + 4, cast(u32) cw);
+    store_u32(out + 8, cast(u32) ch);
+    return 1;
+}
+
+on_clip_write :: (term: u32, ud: u32, write: u32) {
+    if write == 0 do return;
+    contents := load_u32(write + 4);
+    ncontents := load_u32(write + 8);
+    pick: u32 = 0;
+    i: u32 = 0;
+    while i < ncontents {
+        ent := contents + i * 16;
+        if load_u32(ent + 4) == 10 && bytes_eq(load_u32(ent), "text/plain") {
+            pick = ent;
+            break;
+        }
+        i += 1;
+    }
+    if pick == 0 && ncontents > 0 do pick = contents;
+    if pick != 0 {
+        dptr := load_u32(pick + 8);
+        dlen := load_u32(pick + 12);
+        if dptr != 0 && dlen > 0 {
+            if dlen > 262144 do dlen = 262144;
+            native_osc_set(cast(rawptr) dptr, cast(i32) dlen);
+        }
+    }
+    reply: [12] u8;
+    store_u32(ptr_of(&reply[0]), 12);
+    store_u32(ptr_of(&reply[4]), 0);
+    store_u8(ptr_of(&reply[8]), 0);
+    call_proc2(load_u32(write + 28), write, ptr_of(&reply[0]));
+}
+
+on_clip_read :: (term: u32, ud: u32, read: u32) {
+    if read == 0 do return;
+    n := native_clip_copy(null, 0);
+    buf: u32 = 0;
+    if n > 0 {
+        buf = ghostty_wasm_alloc(cast(u32) n);
+        if buf != 0 do native_clip_copy(cast(rawptr) buf, n);
+    }
+    content: [16] u8;
+    mime := "text/plain";
+    store_u32(ptr_of(&content[0]), ptr_of(mime.data));
+    store_u32(ptr_of(&content[4]), 10);
+    store_u32(ptr_of(&content[8]), buf);
+    store_u32(ptr_of(&content[12]), cast(u32) n);
+    reply: [28] u8;
+    store_u32(ptr_of(&reply[0]), 28);
+    store_u32(ptr_of(&reply[4]), 0);
+    store_u32(ptr_of(&reply[8]), ptr_of(&content[0]));
+    store_u32(ptr_of(&reply[12]), 1);
+    call_proc2(load_u32(read + 32), read, ptr_of(&reply[0]));
+    if buf != 0 do ghostty_wasm_free(buf, cast(u32) n);
+}
+
+paste_read :: (ud: u32, mime: u32, writer: u32) -> u32 {
+    if g_paste_ptr == 0 || g_paste_len <= 0 || writer == 0 do return 0;
+    return call_proc3(load_u32(writer), load_u32(writer + 4), g_paste_ptr, cast(u32) g_paste_len);
+}
+
+#local
+install_callbacks :: (s: &Session, handle: u32) {
+    ghostty_terminal_set(s.term, OPT_USERDATA, handle);
+    ghostty_terminal_set(s.term, OPT_WRITE_PTY, cast(u32) on_write);
+    ghostty_terminal_set(s.term, OPT_BELL, cast(u32) on_bell);
+    ghostty_terminal_set(s.term, OPT_TITLE, cast(u32) on_title);
+    ghostty_terminal_set(s.term, OPT_SIZE, cast(u32) on_size);
+    ghostty_terminal_set(s.term, OPT_CLIP_WRITE, cast(u32) on_clip_write);
+    ghostty_terminal_set(s.term, OPT_CLIP_READ, cast(u32) on_clip_read);
+}
+
+#local
+drop_pair :: (handle: u32, slot: u32) {
+    if handle != 0 do ghostty_terminal_free(handle);
+    if slot != 0 do ghostty_wasm_free_opaque(slot);
+}
+
+#local
+free_vt :: (s: &Session) {
+    if s.mouse_ev != 0 do ghostty_mouse_event_free(s.mouse_ev);
+    if s.mouse_ev_slot != 0 do ghostty_wasm_free_opaque(s.mouse_ev_slot);
+    if s.mouse_enc != 0 do ghostty_mouse_encoder_free(s.mouse_enc);
+    if s.mouse_enc_slot != 0 do ghostty_wasm_free_opaque(s.mouse_enc_slot);
+    if s.key_ev != 0 do ghostty_key_event_free(s.key_ev);
+    if s.key_ev_slot != 0 do ghostty_wasm_free_opaque(s.key_ev_slot);
+    if s.key_enc != 0 do ghostty_key_encoder_free(s.key_enc);
+    if s.key_enc_slot != 0 do ghostty_wasm_free_opaque(s.key_enc_slot);
+    if s.row_cells != 0 do ghostty_render_state_row_cells_free(s.row_cells);
+    if s.cells_slot != 0 do ghostty_wasm_free_opaque(s.cells_slot);
+    if s.rows_iter != 0 do ghostty_render_state_row_iterator_free(s.rows_iter);
+    if s.rows_slot != 0 do ghostty_wasm_free_opaque(s.rows_slot);
+    if s.render != 0 do ghostty_render_state_free(s.render);
+    if s.render_slot != 0 do ghostty_wasm_free_opaque(s.render_slot);
+    drop_pair(s.term, s.term_slot);
+}
+
+#local
+rgb_of :: (c: u32) -> (r: u32, g: u32, b: u32) {
+    return (c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF;
+}
+
+#local
+pack_rgb :: (p: u32) -> u32 {
+    return (load_u8(p) << 24) | (load_u8(p + 1) << 16) | (load_u8(p + 2) << 8) | 0xFF;
+}
+
+#local
+write_rgb :: (p: u32, c: u32) {
+    r, g, b := rgb_of(c);
+    store_u8(p, r);
+    store_u8(p + 1, g);
+    store_u8(p + 2, b);
+}
+
+#local
+level_at :: (i: i32) -> u32 {
+    if i <= 0 do return 0;
+    if i == 1 do return 95;
+    if i == 2 do return 135;
+    if i == 3 do return 175;
+    if i == 4 do return 215;
+    return 255;
+}
+
+term_set_colors :: (handle: u32, rgba: rawptr, count: i32) -> i32 {
+    if handle == 0 || handle > 8 || rgba == null || count < 19 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    base := ptr_of(rgba);
+    same := true;
+    i := 0;
+    while i < 19 {
+        v := load_u32(base + cast(u32) (i * 4));
+        if s.theme[i] != v do same = false;
+        i += 1;
+    }
+    if s.theme_ready != 0 && same do return 0;
+    i = 0;
+    while i < 19 {
+        s.theme[i] = load_u32(base + cast(u32) (i * 4));
+        i += 1;
+    }
+    s.theme_ready = 1;
+    fg: [4] u8;
+    bg: [4] u8;
+    cur: [4] u8;
+    write_rgb(ptr_of(&fg[0]), s.theme[0]);
+    write_rgb(ptr_of(&bg[0]), s.theme[1]);
+    write_rgb(ptr_of(&cur[0]), s.theme[2]);
+    pal := ghostty_wasm_alloc(256 * 3);
+    if pal == 0 do return -1;
+    i = 0;
+    while i < 16 {
+        write_rgb(pal + cast(u32) (i * 3), s.theme[3 + i]);
+        i += 1;
+    }
+    n := 16;
+    r := 0;
+    while r < 6 {
+        g := 0;
+        while g < 6 {
+            b := 0;
+            while b < 6 {
+                store_u8(pal + cast(u32) (n * 3), level_at(r));
+                store_u8(pal + cast(u32) (n * 3 + 1), level_at(g));
+                store_u8(pal + cast(u32) (n * 3 + 2), level_at(b));
+                n += 1;
+                b += 1;
+            }
+            g += 1;
+        }
+        r += 1;
+    }
+    g := 0;
+    while g < 24 {
+        v := cast(u32) (8 + g * 10);
+        store_u8(pal + cast(u32) ((232 + g) * 3), v);
+        store_u8(pal + cast(u32) ((232 + g) * 3 + 1), v);
+        store_u8(pal + cast(u32) ((232 + g) * 3 + 2), v);
+        g += 1;
+    }
+    ghostty_terminal_set(s.term, OPT_COLOR_FG, ptr_of(&fg[0]));
+    ghostty_terminal_set(s.term, OPT_COLOR_BG, ptr_of(&bg[0]));
+    ghostty_terminal_set(s.term, OPT_COLOR_CURSOR, ptr_of(&cur[0]));
+    ghostty_terminal_set(s.term, OPT_COLOR_PALETTE, pal);
+    ghostty_wasm_free(pal, 256 * 3);
+    s.dirty = 1;
+    return 1;
+}
+
+term_resize :: (handle: u32, cols: i32, rows: i32, cell_w: i32, cell_h: i32) -> i32 {
+    if handle == 0 || handle > 8 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    if cols < 2 do cols = 2;
+    if rows < 2 do rows = 2;
+    if cols > 500 do cols = 500;
+    if rows > 200 do rows = 200;
+    if cell_w < 1 do cell_w = 1;
+    if cell_h < 1 do cell_h = 1;
+    if s.cols == cols && s.rows == rows && s.cell_w == cell_w && s.cell_h == cell_h do return 0;
+    s.cols = cols;
+    s.rows = rows;
+    s.cell_w = cell_w;
+    s.cell_h = cell_h;
+    s.sel_on = 0;
+    ghostty_terminal_resize(s.term, cast(u32) cols, cast(u32) rows, cast(u32) cell_w, cast(u32) cell_h);
+    native_pty_resize(handle, cols, rows, cell_w, cell_h);
+    s.dirty = 1;
+    return 0;
+}
+
+term_spawn :: (cwd: str, shell: str, cols: i32, rows: i32) -> u32 {
+    if cols < 2 do cols = 2;
+    if rows < 2 do rows = 2;
+    if cols > 500 do cols = 500;
+    if rows > 200 do rows = 200;
+    cwd_ptr := cast(rawptr) null;
+    cwd_len := 0;
+    if cwd.count > 0 {
+        cwd_ptr = cwd.data;
+        cwd_len = cwd.count;
+    }
+    sh_ptr := cast(rawptr) null;
+    sh_len := 0;
+    if shell.count > 0 {
+        sh_ptr = shell.data;
+        sh_len = shell.count;
+    }
+    handle := native_pty_open(cwd_ptr, cwd_len, sh_ptr, sh_len, cols, rows);
+    if handle == 0 do return 0;
+    s := session_at(handle);
+    term, term_slot := open_pair(cast(u32) cols, cast(u32) rows);
+    if term == 0 {
+        native_pty_close(handle);
+        return 0;
+    }
+    s.live = 1;
+    s.term = term;
+    s.term_slot = term_slot;
+    s.cols = cols;
+    s.rows = rows;
+    s.cell_w = 8;
+    s.cell_h = 16;
+    rs, rs_slot := open_one();
+    if rs_slot != 0 && ghostty_render_state_new(0, rs_slot) == 0 {
+        s.render = ghostty_wasm_take_opaque(rs_slot);
+        s.render_slot = rs_slot;
+    }
+    it, it_slot := open_one();
+    if it_slot != 0 && ghostty_render_state_row_iterator_new(0, it_slot) == 0 {
+        s.rows_iter = ghostty_wasm_take_opaque(it_slot);
+        s.rows_slot = it_slot;
+    }
+    cells, cells_slot := open_one();
+    if cells_slot != 0 && ghostty_render_state_row_cells_new(0, cells_slot) == 0 {
+        s.row_cells = ghostty_wasm_take_opaque(cells_slot);
+        s.cells_slot = cells_slot;
+    }
+    ke, ke_slot := open_one();
+    if ke_slot != 0 && ghostty_key_encoder_new(0, ke_slot) == 0 {
+        s.key_enc = ghostty_wasm_take_opaque(ke_slot);
+        s.key_enc_slot = ke_slot;
+    }
+    kv, kv_slot := open_one();
+    if kv_slot != 0 && ghostty_key_event_new(0, kv_slot) == 0 {
+        s.key_ev = ghostty_wasm_take_opaque(kv_slot);
+        s.key_ev_slot = kv_slot;
+    }
+    me, me_slot := open_one();
+    mv, mv_slot := open_one();
+    if me_slot != 0 && mv_slot != 0 &&
+       ghostty_mouse_encoder_new(0, me_slot) == 0 &&
+       ghostty_mouse_event_new(0, mv_slot) == 0 {
+        s.mouse_enc = ghostty_wasm_take_opaque(me_slot);
+        s.mouse_enc_slot = me_slot;
+        s.mouse_ev = ghostty_wasm_take_opaque(mv_slot);
+        s.mouse_ev_slot = mv_slot;
+        s.mouse_ready = 1;
+        flag: [1] u8;
+        flag[0] = 1;
+        ghostty_mouse_encoder_set(s.mouse_enc, 5, ptr_of(&flag[0]));
+    } else {
+        if me_slot != 0 do ghostty_wasm_free_opaque(me_slot);
+        if mv_slot != 0 do ghostty_wasm_free_opaque(mv_slot);
+    }
+    install_callbacks(s, handle);
+    ghostty_terminal_resize(s.term, cast(u32) cols, cast(u32) rows, 8, 16);
+    return handle;
+}
+
+term_kill :: (handle: u32) -> i32 {
+    if handle == 0 || handle > 8 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    free_vt(s);
+    native_pty_close(handle);
+    *s = Session.{};
+    return 0;
+}
+
+term_poll :: (handle: u32) -> (state: u32, exit_code: i32) {
+    code: i32 = 0;
+    if handle == 0 do return 0, 0;
+    st := native_pty_state(handle, &code);
+    return st, code;
+}
+
+term_session_count :: () -> i32 {
+    n := 0;
+    i := 0;
+    while i < 8 {
+        if g_sessions[i].live != 0 do n += 1;
+        i += 1;
+    }
+    return n;
+}
+
+#local
+feed_pty :: (handle: u32) -> i32 {
+    s := session_at(handle);
+    if s.live == 0 do return 0;
+    changed := 0;
+    buf: [8192] u8;
+    while true {
+        n := native_pty_read(handle, &buf[0], 8192);
+        if n > 0 {
+            ghostty_terminal_vt_write(s.term, ptr_of(&buf[0]), cast(u32) n);
+            changed = 1;
+            continue;
+        }
+        break;
+    }
+    if changed != 0 do s.dirty = 1;
+    return changed;
+}
+
+term_pump_io :: () -> bool {
+    changed := false;
+    i: u32 = 1;
+    while i <= 8 {
+        if g_sessions[i - 1].live != 0 {
+            if feed_pty(i) != 0 do changed = true;
+            if g_sessions[i - 1].bell != 0 || g_sessions[i - 1].dirty != 0 do changed = true;
+        }
+        i += 1;
+    }
+    return changed;
+}
+
+term_wait_ms :: (ms: i32) -> bool {
+    if ms < 1 do ms = 1;
+    return native_pty_wait(ms) != 0;
+}
+
+term_title :: (handle: u32, allocator := context.temp_allocator) -> str {
+    if handle == 0 || handle > 8 do return "";
+    s := session_at(handle);
+    if s.live == 0 || s.title_len <= 0 do return "";
+    buf := make([] u8, s.title_len, allocator);
+    i := 0;
+    while i < s.title_len {
+        buf[i] = s.title[i];
+        i += 1;
+    }
+    return buf;
+}
+
+term_sync_clipboard :: () {
+    if ui.g_ui.headless do return;
+    n := native_osc_take(null, 0);
+    if n > 0 {
+        buf := make([] u8, n, context.temp_allocator);
+        got := native_osc_take(buf.data, buf.count);
+        if got > 0 {
+            raylib.SetClipboardText(cptr.make(theme.to_temp_cstr(buf[0 .. got])));
+        }
+    }
+    if term_session_count() <= 0 do return;
+    cp := raylib.GetClipboardText();
+    if cp.data == 0 {
+        native_clip_set(null, 0);
+        return;
+    }
+    bytes := cptr.extract_str(cp, .[]);
+    if bytes <= 0 {
+        native_clip_set(null, 0);
+        return;
+    }
+    if bytes > 262144 do bytes = 262144;
+    buf := make([] u8, cast(i32) bytes, context.temp_allocator);
+    cptr.extract_str(cp, buf);
+    native_clip_set(buf.data, buf.count);
+}
+
+#local
+ghostty_key :: (key: i32) -> u32 {
+    if key >= 65 && key <= 90 do return 20 + cast(u32) (key - 65);
+    if key >= 48 && key <= 57 do return 6 + cast(u32) (key - 48);
+    if key >= 290 && key <= 301 do return 121 + cast(u32) (key - 290);
+    if key >= 320 && key <= 329 do return 80 + cast(u32) (key - 320);
+    if key == 32 do return 63;
+    if key == 39 do return 48;
+    if key == 44 do return 5;
+    if key == 45 do return 46;
+    if key == 46 do return 47;
+    if key == 47 do return 50;
+    if key == 59 do return 49;
+    if key == 61 do return 16;
+    if key == 91 do return 3;
+    if key == 92 do return 2;
+    if key == 93 do return 4;
+    if key == 96 do return 1;
+    if key == 256 do return 120;
+    if key == 257 do return 58;
+    if key == 258 do return 64;
+    if key == 259 do return 53;
+    if key == 260 do return 72;
+    if key == 261 do return 68;
+    if key == 262 do return 77;
+    if key == 263 do return 76;
+    if key == 264 do return 75;
+    if key == 265 do return 78;
+    if key == 266 do return 74;
+    if key == 267 do return 73;
+    if key == 268 do return 71;
+    if key == 269 do return 69;
+    if key == 330 do return 95;
+    if key == 331 do return 96;
+    if key == 332 do return 104;
+    if key == 333 do return 107;
+    if key == 334 do return 90;
+    if key == 335 do return 97;
+    if key == 336 do return 98;
+    if key == 340 do return 61;
+    if key == 344 do return 62;
+    if key == 341 do return 56;
+    if key == 345 do return 57;
+    if key == 342 do return 51;
+    if key == 346 do return 52;
+    if key == 343 do return 59;
+    if key == 347 do return 60;
+    return 0;
+}
+
+#local
+unshifted_cp :: (key: i32) -> u32 {
+    if key >= 65 && key <= 90 do return cast(u32) ('a' + (key - 65));
+    if key >= 48 && key <= 57 do return cast(u32) key;
+    if key == 32 do return ' ';
+    if key == 39 do return '\'';
+    if key == 44 do return ',';
+    if key == 45 do return '-';
+    if key == 46 do return '.';
+    if key == 47 do return '/';
+    if key == 59 do return ';';
+    if key == 61 do return '=';
+    if key == 91 do return '[';
+    if key == 92 do return '\\';
+    if key == 93 do return ']';
+    if key == 96 do return '`';
+    return 0;
+}
+
+term_write :: (handle: u32, text: rawptr, len: i32) -> i32 {
+    if handle == 0 || text == null || len <= 0 do return -1;
+    return native_pty_write(handle, text, len);
+}
+
+term_key :: (handle: u32, rl_key: i32, action: i32, mods: i32, utf8: rawptr, utf8_len: i32) -> i32 {
+    if handle == 0 || handle > 8 do return 0;
+    s := session_at(handle);
+    if s.live == 0 || s.key_enc == 0 || s.key_ev == 0 do return 0;
+    if (mods & MOD_SUPER) != 0 do return 0;
+    ghostty_key_encoder_set_from_terminal(s.key_enc, s.term);
+    opt: [1] u8;
+    opt[0] = 1;
+    ghostty_key_encoder_set(s.key_enc, 7, ptr_of(&opt[0]));
+    gkey := ghostty_key(rl_key);
+    act: u32 = 0;
+    if action == 1 do act = 1;
+    if action == 2 do act = 2;
+    if gkey != 0 {
+        ghostty_key_event_set_key(s.key_ev, gkey);
+        ghostty_key_event_set_action(s.key_ev, act);
+        ghostty_key_event_set_mods(s.key_ev, cast(u32) mods);
+        ucp := unshifted_cp(rl_key);
+        ghostty_key_event_set_unshifted_codepoint(s.key_ev, ucp);
+        consumed_mods: u32 = 0;
+        if ucp != 0 && (mods & MOD_SHIFT) != 0 do consumed_mods = MOD_SHIFT;
+        ghostty_key_event_set_consumed_mods(s.key_ev, consumed_mods);
+        use_text := act != 0 && utf8 != null && utf8_len > 0 && (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0;
+        text: [8] u8;
+        if use_text {
+            store_u32(ptr_of(&text[0]), ptr_of(utf8));
+            store_u32(ptr_of(&text[4]), cast(u32) utf8_len);
+        } else {
+            store_u32(ptr_of(&text[0]), 0);
+            store_u32(ptr_of(&text[4]), 0);
+        }
+        ghostty_key_event_set_utf8(s.key_ev, ptr_of(&text[0]));
+        out: [128] u8;
+        written: u32 = 0;
+        if ghostty_key_encoder_encode(s.key_enc, s.key_ev, ptr_of(&out[0]), 128, ptr_of(&written)) == 0 && written > 0 {
+            native_pty_write(handle, &out[0], cast(i32) written);
+            if use_text do return 1;
+        }
+        return 0;
+    }
+    if act != 0 && utf8 != null && utf8_len > 0 && (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
+        native_pty_write(handle, utf8, utf8_len);
+        return 1;
+    }
+    return 0;
+}
+
+term_paste :: (handle: u32, text: rawptr, len: i32) -> i32 {
+    if handle == 0 || handle > 8 || text == null || len <= 0 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    mime_s := "text/plain";
+    mime: [8] u8;
+    store_u32(ptr_of(&mime[0]), ptr_of(mime_s.data));
+    store_u32(ptr_of(&mime[4]), 10);
+    paste: [32] u8;
+    i := 0;
+    while i < 32 {
+        paste[i] = 0;
+        i += 1;
+    }
+    store_u32(ptr_of(&paste[0]), 32);
+    store_u32(ptr_of(&paste[12]), ptr_of(&mime[0]));
+    store_u32(ptr_of(&paste[16]), 1);
+    store_u32(ptr_of(&paste[20]), cast(u32) paste_read);
+    store_u32(ptr_of(&paste[24]), handle);
+    paste[28] = 1;
+    g_paste_ptr = ptr_of(text);
+    g_paste_len = len;
+    pasted: u32 = 0;
+    rc := ghostty_terminal_paste(s.term, ptr_of(&paste[0]), ptr_of(&pasted));
+    g_paste_ptr = 0;
+    g_paste_len = 0;
+    if rc != 0 do return -1;
+    return len;
+}
+
+#local
+cell_selected :: (s: &Session, row: i32, col: i32) -> bool {
+    if s.sel_on == 0 do return false;
+    r0 := s.sel_r0;
+    c0 := s.sel_c0;
+    r1 := s.sel_r1;
+    c1 := s.sel_c1;
+    if r0 > r1 || (r0 == r1 && c0 > c1) {
+        r0 = s.sel_r1;
+        c0 = s.sel_c1;
+        r1 = s.sel_r0;
+        c1 = s.sel_c0;
+    }
+    if row < r0 || row > r1 do return false;
+    if r0 == r1 do return col >= c0 && col <= c1;
+    if row == r0 do return col >= c0;
+    if row == r1 do return col <= c1;
+    return true;
+}
+
+#local
+fill_cells :: (s: &Session, out: rawptr, cap: i32) -> i32 {
+    if s.term == 0 || s.render == 0 do return 0;
+    ghostty_render_state_update(s.render, s.term);
+    fg: [4] u8;
+    bg: [4] u8;
+    fg[0] = 192; fg[1] = 202; fg[2] = 245;
+    bg[0] = 26; bg[1] = 27; bg[2] = 38;
+    ghostty_render_state_get(s.render, RS_FG, ptr_of(&fg[0]));
+    ghostty_render_state_get(s.render, RS_BG, ptr_of(&bg[0]));
+    track: [4] u8;
+    ghostty_terminal_get(s.term, DATA_MOUSE, ptr_of(&track[0]));
+    s.mouse_tracking = cast(i32) track[0];
+    if s.mouse_tracking != 0 do s.sel_on = 0;
+    dims: [4] u8;
+    ghostty_render_state_get(s.render, RS_COLS, ptr_of(&dims[0]));
+    cols := cast(i32) load_u16(ptr_of(&dims[0]));
+    ghostty_render_state_get(s.render, RS_ROWS, ptr_of(&dims[0]));
+    rows := cast(i32) load_u16(ptr_of(&dims[0]));
+    if cols <= 0 || rows <= 0 do return 0;
+    total := cols * rows;
+    if out == null || cap <= 0 do return total;
+    limit := cap;
+    if limit > total do limit = total;
+    fg_packed := pack_rgb(ptr_of(&fg[0]));
+    bg_packed := pack_rgb(ptr_of(&bg[0]));
+    i := 0;
+    while i < limit {
+        dest := cast(&TermCell) (ptr_of(out) + cast(u32) (i * 32));
+        cell := TermCell.{};
+        cell.fg = fg_packed;
+        cell.bg = bg_packed;
+        dest.* = cell;
+        i += 1;
+    }
+    if s.rows_iter == 0 || s.row_cells == 0 do return total;
+    if ghostty_render_state_get(s.render, RS_ROWS_ITER, ptr_of(&s.rows_iter)) != 0 do return total;
+    written := 0;
+    while ghostty_render_state_row_iterator_next(s.rows_iter) != 0 && written < limit {
+        ybox: [4] u8;
+        ghostty_render_state_row_get(s.rows_iter, ROW_Y, ptr_of(&ybox[0]));
+        vy := cast(i32) load_u32(ptr_of(&ybox[0]));
+        if ghostty_render_state_row_get(s.rows_iter, ROW_CELLS, ptr_of(&s.row_cells)) != 0 do break;
+        col := 0;
+        while ghostty_render_state_row_cells_next(s.row_cells) != 0 && written < limit {
+            rawb: [8] u8;
+            ghostty_render_state_row_cells_get(s.row_cells, GVT_CELL_RAW, ptr_of(&rawb[0]));
+            wideb: [4] u8;
+            ghostty_cell_get(load_u64(ptr_of(&rawb[0])), GVT_CELL_WIDE, ptr_of(&wideb[0]));
+            wide := load_u32(ptr_of(&wideb[0]));
+            flags: u32 = 0;
+            if wide == 1 do flags |= CELL_WIDE;
+            if wide == 2 || wide == 3 do flags |= CELL_SPACER;
+            style: [16] u8;
+            if ghostty_render_state_row_cells_get(s.row_cells, GVT_CELL_STYLE, ptr_of(&style[0])) == 0 {
+                sf := load_u16(ptr_of(&style[12]));
+                if (sf & 1) != 0 do flags |= CELL_BOLD;
+                if (sf & 2) != 0 do flags |= CELL_ITALIC;
+                if (sf & 4) != 0 do flags |= CELL_FAINT;
+                if (sf & 16) != 0 do flags |= CELL_INVERSE;
+                if (sf & 32) != 0 do flags |= CELL_INVISIBLE;
+                if (sf & 64) != 0 do flags |= CELL_STRIKE;
+                if (sf & 0x700) != 0 do flags |= CELL_UNDERLINE;
+            }
+            if cell_selected(s, vy, col) do flags |= CELL_SELECTED;
+            cfg: [4] u8;
+            cbg: [4] u8;
+            c := 0;
+            while c < 3 {
+                cfg[c] = fg[c];
+                cbg[c] = bg[c];
+                c += 1;
+            }
+            if ghostty_render_state_row_cells_get(s.row_cells, 6, ptr_of(&cfg[0])) != 0 {
+                c = 0;
+                while c < 3 {
+                    cfg[c] = fg[c];
+                    c += 1;
+                }
+            }
+            if ghostty_render_state_row_cells_get(s.row_cells, 5, ptr_of(&cbg[0])) != 0 {
+                c = 0;
+                while c < 3 {
+                    cbg[c] = bg[c];
+                    c += 1;
+                }
+            }
+            cell := TermCell.{};
+            cell.fg = pack_rgb(ptr_of(&cfg[0]));
+            cell.bg = pack_rgb(ptr_of(&cbg[0]));
+            cell.flags = flags;
+            if (flags & CELL_SPACER) == 0 {
+                tmp: [32] u8;
+                gb: [12] u8;
+                store_u32(ptr_of(&gb[0]), ptr_of(&tmp[0]));
+                store_u32(ptr_of(&gb[4]), 32);
+                if ghostty_render_state_row_cells_get(s.row_cells, GVT_CELL_UTF8, ptr_of(&gb[0])) == 0 {
+                    n := load_u32(ptr_of(&gb[8]));
+                    if n > 16 do n = 16;
+                    k: u32 = 0;
+                    while k < n {
+                        cell.utf8[k] = tmp[k];
+                        k += 1;
+                    }
+                    cell.utf8_len = n;
+                }
+            }
+            dest := cast(&TermCell) (ptr_of(out) + cast(u32) (written * 32));
+            dest.* = cell;
+            written += 1;
+            col += 1;
+        }
+    }
+    return total;
+}
+
+term_cells :: (handle: u32, out: rawptr, cap: i32) -> i32 {
+    if handle == 0 || handle > 8 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    return fill_cells(s, out, cap);
+}
+
+term_info :: (handle: u32, out: rawptr) -> i32 {
+    if handle == 0 || handle > 8 || out == null do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    info := TermInfo.{};
+    info.cols = cast(u32) s.cols;
+    info.rows = cast(u32) s.rows;
+    info.bell = cast(u32) s.bell;
+    info.dirty = cast(u32) s.dirty;
+    s.bell = 0;
+    s.dirty = 0;
+    box: [4] u8;
+    ghostty_terminal_get(s.term, DATA_CURSOR_X, ptr_of(&box[0]));
+    cx := load_u16(ptr_of(&box[0]));
+    ghostty_terminal_get(s.term, DATA_CURSOR_Y, ptr_of(&box[0]));
+    cy := load_u16(ptr_of(&box[0]));
+    ghostty_terminal_get(s.term, DATA_CURSOR_VISIBLE, ptr_of(&box[0]));
+    vis := load_u8(ptr_of(&box[0]));
+    ghostty_terminal_get(s.term, DATA_MOUSE, ptr_of(&box[0]));
+    tracking := load_u8(ptr_of(&box[0]));
+    blink: u32 = 1;
+    fg: [4] u8;
+    bg: [4] u8;
+    cur: [4] u8;
+    fg[0] = 192; fg[1] = 202; fg[2] = 245;
+    bg[0] = 26; bg[1] = 27; bg[2] = 38;
+    cur[0] = 192; cur[1] = 202; cur[2] = 245;
+    if s.render != 0 {
+        ghostty_render_state_update(s.render, s.term);
+        has: [4] u8;
+        ghostty_render_state_get(s.render, RS_CURSOR_HAS, ptr_of(&has[0]));
+        if has[0] != 0 {
+            ghostty_render_state_get(s.render, RS_CURSOR_X, ptr_of(&box[0]));
+            cx = load_u16(ptr_of(&box[0]));
+            ghostty_render_state_get(s.render, RS_CURSOR_Y, ptr_of(&box[0]));
+            cy = load_u16(ptr_of(&box[0]));
+        }
+        ghostty_render_state_get(s.render, RS_CURSOR_VISIBLE, ptr_of(&box[0]));
+        vis = load_u8(ptr_of(&box[0]));
+        ghostty_render_state_get(s.render, RS_CURSOR_BLINK, ptr_of(&box[0]));
+        blink = load_u8(ptr_of(&box[0]));
+        ghostty_render_state_get(s.render, RS_FG, ptr_of(&fg[0]));
+        ghostty_render_state_get(s.render, RS_BG, ptr_of(&bg[0]));
+        if ghostty_render_state_get(s.render, RS_CURSOR_COLOR, ptr_of(&cur[0])) != 0 {
+            cur[0] = fg[0];
+            cur[1] = fg[1];
+            cur[2] = fg[2];
+        }
+    }
+    info.cursor_x = cx;
+    info.cursor_y = cy;
+    info.cursor_visible = vis;
+    info.cursor_blink = blink;
+    info.mouse_tracking = tracking;
+    info.fg = pack_rgb(ptr_of(&fg[0]));
+    info.bg = pack_rgb(ptr_of(&bg[0]));
+    info.cursor_color = pack_rgb(ptr_of(&cur[0]));
+    s.mouse_tracking = cast(i32) tracking;
+    dest := cast(&TermInfo) out;
+    dest.* = info;
+    return 0;
+}
+
+#local
+cell_at :: (s: &Session, x: i32, y: i32) -> (ok: bool, col: i32, row: i32) {
+    if s.cell_w <= 0 || s.cell_h <= 0 do return false, 0, 0;
+    c := x / s.cell_w;
+    r := y / s.cell_h;
+    if c < 0 do c = 0;
+    if r < 0 do r = 0;
+    if c >= s.cols do c = s.cols - 1;
+    if r >= s.rows do r = s.rows - 1;
+    return true, c, r;
+}
+
+#local
+encode_mouse :: (s: &Session, handle: u32, action: u32, button: u32, mods: i32, x: i32, y: i32) {
+    if s.mouse_ready == 0 do return;
+    ghostty_mouse_encoder_set_from_terminal(s.mouse_enc, s.term);
+    sz: [36] u8;
+    i := 0;
+    while i < 36 {
+        sz[i] = 0;
+        i += 1;
+    }
+    store_u32(ptr_of(&sz[0]), 36);
+    store_u32(ptr_of(&sz[4]), cast(u32) (s.cols * s.cell_w));
+    store_u32(ptr_of(&sz[8]), cast(u32) (s.rows * s.cell_h));
+    store_u32(ptr_of(&sz[12]), cast(u32) s.cell_w);
+    store_u32(ptr_of(&sz[16]), cast(u32) s.cell_h);
+    ghostty_mouse_encoder_set(s.mouse_enc, 3, ptr_of(&sz[0]));
+    held: [1] u8;
+    if button != 0 do held[0] = 1;
+    ghostty_mouse_encoder_set(s.mouse_enc, 4, ptr_of(&held[0]));
+    ghostty_mouse_event_set_action(s.mouse_ev, action);
+    ghostty_mouse_event_set_button(s.mouse_ev, button);
+    ghostty_mouse_event_set_mods(s.mouse_ev, cast(u32) mods);
+    pos: [8] u8;
+    (cast(&f32) &pos[0]).* = cast(f32) x;
+    (cast(&f32) &pos[4]).* = cast(f32) y;
+    ghostty_mouse_event_set_position(s.mouse_ev, ptr_of(&pos[0]));
+    out: [128] u8;
+    written: u32 = 0;
+    if ghostty_mouse_encoder_encode(s.mouse_enc, s.mouse_ev, ptr_of(&out[0]), 128, ptr_of(&written)) == 0 && written > 0 {
+        native_pty_write(handle, &out[0], cast(i32) written);
+    }
+}
+
+term_pointer :: (handle: u32, x: i32, y: i32, cell_w: i32, cell_h: i32, grid_w: i32, grid_h: i32, down_mask: i32, pressed_mask: i32, released_mask: i32, wheel: i32, mods: i32, flags: i32) -> i32 {
+    if handle == 0 || handle > 8 do return -1;
+    s := session_at(handle);
+    if s.live == 0 do return -1;
+    if cell_w > 0 do s.cell_w = cell_w;
+    if cell_h > 0 do s.cell_h = cell_h;
+    inside := (flags & 1) != 0;
+    focused := (flags & 2) != 0;
+    if !focused && s.dragging == 0 do return 0;
+    track: [4] u8;
+    ghostty_terminal_get(s.term, DATA_MOUSE, ptr_of(&track[0]));
+    s.mouse_tracking = cast(i32) track[0];
+    if s.mouse_tracking != 0 && s.mouse_ready != 0 {
+        buttons: [3] u32;
+        buttons[0] = 1;
+        buttons[1] = 2;
+        buttons[2] = 3;
+        i := 0;
+        while i < 3 {
+            bit := 1 << i;
+            if (pressed_mask & bit) != 0 do encode_mouse(s, handle, 0, buttons[i], mods, x, y);
+            if (released_mask & bit) != 0 do encode_mouse(s, handle, 1, buttons[i], mods, x, y);
+            i += 1;
+        }
+        if down_mask != 0 && inside do encode_mouse(s, handle, 2, 1, mods, x, y);
+        if wheel != 0 && inside {
+            b: u32 = 5;
+            if wheel > 0 do b = 4;
+            encode_mouse(s, handle, 0, b, mods, x, y);
+            encode_mouse(s, handle, 1, b, mods, x, y);
+        }
+        return 1;
+    }
+    if wheel != 0 && inside {
+        scroll: [24] u8;
+        i := 0;
+        while i < 24 {
+            scroll[i] = 0;
+            i += 1;
+        }
+        store_u32(ptr_of(&scroll[0]), 2);
+        store_u32(ptr_of(&scroll[8]), cast(u32) (-3 * wheel));
+        ghostty_terminal_scroll_viewport(s.term, ptr_of(&scroll[0]));
+        s.sel_on = 0;
+        s.dirty = 1;
+    }
+    ok, col, row := cell_at(s, x, y);
+    if (pressed_mask & 1) != 0 && inside && ok {
+        now := raylib.GetTime();
+        dbl := s.last_click_r == row && s.last_click_c == col && (now - s.last_click_s) < 0.4;
+        s.last_click_s = now;
+        s.last_click_r = row;
+        s.last_click_c = col;
+        s.dragging = 1;
+        if dbl {
+            // Word select is filled from the current grid below.
+            s.sel_on = 0;
+        } else {
+            s.sel_on = 1;
+            s.sel_r0 = row;
+            s.sel_r1 = row;
+            s.sel_c0 = col;
+            s.sel_c1 = col;
+        }
+        s.dirty = 1;
+        if dbl do select_word(s, row, col);
+    } elseif s.dragging != 0 && (down_mask & 1) != 0 && ok {
+        s.sel_r1 = row;
+        s.sel_c1 = col;
+        s.sel_on = 1;
+        s.dirty = 1;
+    }
+    if (released_mask & 1) != 0 do s.dragging = 0;
+    return 0;
+}
+
+#local
+select_word :: (s: &Session, row: i32, col: i32) {
+    if row < 0 || row >= s.rows || col < 0 || col >= s.cols do return;
+    total := s.cols * s.rows;
+    if total <= 0 do return;
+    raw := ghostty_wasm_alloc(cast(u32) (total * 32));
+    if raw == 0 do return;
+    s.sel_on = 0;
+    count := fill_cells(s, cast(rawptr) raw, total);
+    if col >= s.cols {
+        ghostty_wasm_free(raw, cast(u32) (total * 32));
+        return;
+    }
+    c0 := col;
+    c1 := col;
+    while c0 > 0 {
+        cell := cast(&TermCell) (raw + cast(u32) ((row * s.cols + (c0 - 1)) * 32));
+        if cell.utf8_len == 0 || (cell.flags & CELL_SPACER) != 0 do break;
+        if cell.utf8[0] == ' ' || cell.utf8[0] == '\t' do break;
+        c0 -= 1;
+    }
+    while c1 + 1 < s.cols {
+        cell := cast(&TermCell) (raw + cast(u32) ((row * s.cols + (c1 + 1)) * 32));
+        if cell.utf8_len == 0 || (cell.flags & CELL_SPACER) != 0 do break;
+        if cell.utf8[0] == ' ' || cell.utf8[0] == '\t' do break;
+        c1 += 1;
+    }
+    ghostty_wasm_free(raw, cast(u32) (total * 32));
+    s.sel_on = 1;
+    s.sel_r0 = row;
+    s.sel_r1 = row;
+    s.sel_c0 = c0;
+    s.sel_c1 = c1;
+}
+
+term_copy :: (handle: u32, out: rawptr, cap: i32) -> i32 {
+    if handle == 0 || handle > 8 do return 0;
+    s := session_at(handle);
+    if s.live == 0 || s.sel_on == 0 || s.cols <= 0 || s.rows <= 0 do return 0;
+    r0 := s.sel_r0;
+    c0 := s.sel_c0;
+    r1 := s.sel_r1;
+    c1 := s.sel_c1;
+    if r0 > r1 || (r0 == r1 && c0 > c1) {
+        r0 = s.sel_r1;
+        c0 = s.sel_c1;
+        r1 = s.sel_r0;
+        c1 = s.sel_c0;
+    }
+    total := s.cols * s.rows;
+    raw := ghostty_wasm_alloc(cast(u32) (total * 32));
+    if raw == 0 do return -1;
+    count := fill_cells(s, cast(rawptr) raw, total);
+    n := 0;
+    cap_bytes := count * 16 + s.rows + 1;
+    tmp := ghostty_wasm_alloc(cast(u32) cap_bytes);
+    if tmp == 0 {
+        ghostty_wasm_free(raw, cast(u32) (total * 32));
+        return -1;
+    }
+    r := r0;
+    while r <= r1 && r < s.rows {
+        from := 0;
+        if r == r0 do from = c0;
+        to := s.cols - 1;
+        if r == r1 do to = c1;
+        c := from;
+        while c <= to && c < s.cols {
+            idx := r * s.cols + c;
+            if idx >= 0 && idx < count {
+                cell := cast(&TermCell) (raw + cast(u32) (idx * 32));
+                if (cell.flags & CELL_SPACER) == 0 {
+                    if cell.utf8_len == 0 {
+                        if n < cap_bytes {
+                            store_u8(tmp + cast(u32) n, ' ');
+                            n += 1;
+                        }
+                    } else {
+                        take := cast(i32) cell.utf8_len;
+                        if take > 16 do take = 16;
+                        k := 0;
+                        while k < take && n < cap_bytes {
+                            store_u8(tmp + cast(u32) n, cast(u32) cell.utf8[k]);
+                            n += 1;
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            c += 1;
+        }
+        if r < r1 && n < cap_bytes {
+            store_u8(tmp + cast(u32) n, '\n');
+            n += 1;
+        }
+        r += 1;
+    }
+    ghostty_wasm_free(raw, cast(u32) (total * 32));
+    if out == null || cap <= 0 {
+        ghostty_wasm_free(tmp, cast(u32) cap_bytes);
+        return n;
+    }
+    copy := n;
+    if copy > cap do copy = cap;
+    k := 0;
+    while k < copy {
+        (cast(&u8) (ptr_of(out) + cast(u32) k)).* = cast(u8) load_u8(tmp + cast(u32) k);
+        k += 1;
+    }
+    ghostty_wasm_free(tmp, cast(u32) cap_bytes);
+    return copy;
+}
+
+#local
+cell_has_byte :: (term: u32, want: u8) -> bool {
+    rs_slot := ghostty_wasm_alloc_opaque();
+    if rs_slot == 0 do return false;
+    if ghostty_render_state_new(0, rs_slot) != 0 {
+        ghostty_wasm_free_opaque(rs_slot);
+        return false;
+    }
+    rs := ghostty_wasm_take_opaque(rs_slot);
+    ok := false;
+    it: u32 = 0;
+    cells: u32 = 0;
+    it_slot: u32 = 0;
+    cells_slot: u32 = 0;
+    if ghostty_render_state_update(rs, term) == 0 {
+        it_slot = ghostty_wasm_alloc_opaque();
+        cells_slot = ghostty_wasm_alloc_opaque();
+        made := it_slot != 0 && cells_slot != 0;
+        if made do made = ghostty_render_state_row_iterator_new(0, it_slot) == 0;
+        if made do made = ghostty_render_state_row_cells_new(0, cells_slot) == 0;
+        if made {
+            it = ghostty_wasm_take_opaque(it_slot);
+            cells = ghostty_wasm_take_opaque(cells_slot);
+            stepped := ghostty_render_state_get(rs, RS_ROWS_ITER, ptr_of(&it)) == 0;
+            if stepped do stepped = ghostty_render_state_row_iterator_next(it) != 0;
+            if stepped do stepped = ghostty_render_state_row_get(it, ROW_CELLS, ptr_of(&cells)) == 0;
+            if stepped do stepped = ghostty_render_state_row_cells_next(cells) != 0;
+            if stepped {
+                tmp: [32] u8;
+                gb: [12] u8;
+                store_u32(ptr_of(&gb[0]), ptr_of(&tmp[0]));
+                store_u32(ptr_of(&gb[4]), 32);
+                if ghostty_render_state_row_cells_get(cells, GVT_CELL_UTF8, ptr_of(&gb[0])) == 0 {
+                    n := load_u32(ptr_of(&gb[8]));
+                    if n > 0 && tmp[0] == want do ok = true;
+                }
+            }
+        }
+    }
+    if cells != 0 do ghostty_render_state_row_cells_free(cells);
+    if cells_slot != 0 do ghostty_wasm_free_opaque(cells_slot);
+    if it != 0 do ghostty_render_state_row_iterator_free(it);
+    if it_slot != 0 do ghostty_wasm_free_opaque(it_slot);
+    ghostty_render_state_free(rs);
+    ghostty_wasm_free_opaque(rs_slot);
+    return ok;
+}
+
+term_vt_selftest :: () -> i32 {
+    term, slot := open_pair(80, 24);
+    if term == 0 do return 1;
+    text := "Hello\r\n";
+    buf := ghostty_wasm_alloc(cast(u32) text.count);
+    if buf == 0 {
+        drop_pair(term, slot);
+        return 1;
+    }
+    i := 0;
+    while i < text.count {
+        store_u8(buf + cast(u32) i, cast(u32) text[i]);
+        i += 1;
+    }
+    ghostty_terminal_vt_write(term, buf, cast(u32) text.count);
+    ghostty_wasm_free(buf, cast(u32) text.count);
+    if !cell_has_byte(term, 'H') {
+        drop_pair(term, slot);
+        return 1;
+    }
+    ghostty_terminal_set(term, OPT_WRITE_PTY, cast(u32) on_write);
+    hi := "Hi";
+    mime_s := "text/plain";
+    mime: [8] u8;
+    store_u32(ptr_of(&mime[0]), ptr_of(mime_s.data));
+    store_u32(ptr_of(&mime[4]), 10);
+    paste: [32] u8;
+    zi := 0;
+    while zi < 32 {
+        paste[zi] = 0;
+        zi += 1;
+    }
+    store_u32(ptr_of(&paste[0]), 32);
+    store_u32(ptr_of(&paste[12]), ptr_of(&mime[0]));
+    store_u32(ptr_of(&paste[16]), 1);
+    store_u32(ptr_of(&paste[20]), cast(u32) paste_read);
+    paste[28] = 1;
+    g_paste_ptr = ptr_of(hi.data);
+    g_paste_len = hi.count;
+    pasted: u32 = 0;
+    if ghostty_terminal_paste(term, ptr_of(&paste[0]), ptr_of(&pasted)) != 0 {
+        g_paste_ptr = 0;
+        drop_pair(term, slot);
+        return 1;
+    }
+    g_paste_ptr = 0;
+    fmt_slot := ghostty_wasm_alloc_opaque();
+    if fmt_slot == 0 || ghostty_formatter_terminal_new(0, fmt_slot, term) != 0 {
+        if fmt_slot != 0 do ghostty_wasm_free_opaque(fmt_slot);
+        drop_pair(term, slot);
+        return 1;
+    }
+    fmt := ghostty_wasm_take_opaque(fmt_slot);
+    out_ptr: u32 = 0;
+    out_len: u32 = 0;
+    rc := ghostty_formatter_format_alloc(fmt, 0, ptr_of(&out_ptr), ptr_of(&out_len));
+    ok := rc == 0 && out_len >= 5 && load_u8(out_ptr) == 'H' && load_u8(out_ptr + 1) == 'e';
+    if out_ptr != 0 do ghostty_free(0, out_ptr, out_len);
+    ghostty_formatter_free(fmt);
+    ghostty_wasm_free_opaque(fmt_slot);
+    drop_pair(term, slot);
+    if ok do return 0;
+    return 1;
+}

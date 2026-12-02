@@ -6,32 +6,13 @@ export PATH="$ONYX_PATH/bin:$PATH"
 
 CMD="${1:-all}"
 
-ensure_ghostty() {
-    local root="third_party/ghostty-vt"
-    local lib="$root/libghostty-vt.a"
-    local hdr="$root/include/ghostty/vt.h"
-    if [[ -f "$lib" && -f "$hdr" ]]; then
-        return
-    fi
-    echo "Fetching libghostty-vt 1.0.2..."
-    mkdir -p "$root"
-    local zip="$root/ghostty-vt.xcframework.zip"
-    curl -fsSL -o "$zip" "https://release.files.ghostty.org/libghostty-vt/1.0.2/ghostty-vt-1.0.2.xcframework.zip"
-    mkdir -p "$root/xcf" "$root/include"
-    unzip -qo "$zip" -d "$root/xcf"
-    cp -R "$root/xcf/ghostty-vt.xcframework/macos-arm64_x86_64/Headers/." "$root/include/"
-    cp "$root/xcf/ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a" "$lib"
-}
-
 build_native() {
     mkdir -p bin
-    ensure_ghostty
     echo "Building native libonyx bridge -> bin/odit_wasm_host.so"
-    local vt="third_party/ghostty-vt"
     gcc -O2 -fPIC -shared -Wall -Wno-missing-braces -Wno-unused-parameter \
-        -I"$ONYX_PATH/include" -I"$vt/include" -DGHOSTTY_STATIC \
+        -I"$ONYX_PATH/include" \
         native/wasm_host.c native/terminal.c -o bin/odit_wasm_host.so \
-        "$vt/libghostty-vt.a" -ldl
+        -ldl
     # Onyx loads .dylib on Darwin. The bridge is the same Mach-O either way.
     if [[ "$(uname)" == Darwin ]]; then
         cp -f bin/odit_wasm_host.so bin/odit_wasm_host.dylib

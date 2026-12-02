@@ -288,6 +288,7 @@ theme_load_font :: (custom_font_path: str = "") {
         font_candidates := .[
             "assets/fonts/JetBrainsMono-Regular.ttf",
             "assets/fonts/NotoSansMono-Regular.ttf",
+            "/Users/brendan/Library/Fonts/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         ];
@@ -317,6 +318,7 @@ load_term_font :: () {
     candidates := .[
         "assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
         "assets/fonts/JetBrainsMono-Regular.ttf",
+        "/Users/brendan/Library/Fonts/JetBrainsMono-Regular.ttf",
         "/System/Library/Fonts/SFNSMono.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",

@@ -28,6 +28,7 @@
 #load "./editor/gif_cache.onyx"
 #load "./editor/nav_history.onyx"
 #load "./editor/view.onyx"
+#load "./terminal/gvt.onyx"
 #load "./terminal/term.onyx"
 #load "./plugin/loader.onyx"
 #load "./plugin/host_abi.onyx"
@@ -646,6 +647,10 @@ navigate_history :: (forward: bool) {
 
 run_headless_selftest :: () {
     println("[odit] Running headless WASM plugin ABI + Settings + Onyx LSP self-test...");
+    if terminal.term_vt_selftest() != 0 {
+        println("[odit] FAIL: ghostty-vt self-test");
+        os.exit(1);
+    }
     g_app.headless_test = true;
     g_app.workspace_root = ".";
     g_app.odit_home      = ".";

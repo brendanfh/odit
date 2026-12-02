@@ -537,7 +537,7 @@ DebugState :: struct {
         debug_command           :: (cmd: u32) -> i32 ---
         debug_get_state         :: (out_ptr: u32, out_cap: u32) -> i32 ---
 
-        // ---- F. Embedded terminal (libghostty-vt). The host owns the PTY. ----
+        // ---- F. Embedded terminal. The host owns the PTY; VT is ghostty-vt.o. ----
 
         host_set_key_mode :: (mode: u32, term_handle: u32) -> void ---
         term_spawn        :: (cwd_ptr: u32, cwd_len: u32, shell_ptr: u32, shell_len: u32, cols: u32, rows: u32) -> u32 ---

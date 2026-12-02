@@ -115,7 +115,7 @@ All coordinates are window-local `(0, 0) .. (ctx.width, ctx.height)` and clipped
 
 ### F. Embedded terminal (`100..107`)
 
-The host owns the PTY and libghostty-vt. A plugin calls `host_set_key_mode(1, handle)` while its pane is focused so keys are encoded for that session instead of the editor. `term_draw` paints the grid in pane-local pixels.
+The host owns the PTY. The VT is the committed `src/terminal/ghostty-vt.o` object. A plugin calls `host_set_key_mode(1, handle)` while its pane is focused so keys are encoded for that session instead of the editor. `term_draw` paints the grid in pane-local pixels.
 
 | Opcode | Function | Status |
 | :---: | :--- | :---: |

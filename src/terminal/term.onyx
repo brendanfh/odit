@@ -1,7 +1,7 @@
 package odit.terminal
 
-// Host terminal surface. libghostty-vt and the PTY live in odit_wasm_host;
-// this package turns Raylib input into key/mouse events and paints cells.
+// Host terminal surface. The VT is ghostty-vt.o; the PTY is odit_wasm_host.
+// This file turns Raylib input into key and mouse events and paints cells.
 
 use core { memory, cptr }
 use raylib
@@ -43,27 +43,6 @@ TermInfo :: struct {
     dirty:           u32;
 }
 
-#foreign "odit_wasm_host" {
-    native_term_spawn          :: (cwd: rawptr, cwd_len: i32, shell: rawptr, shell_len: i32, cols: i32, rows: i32) -> u32 ---
-    native_term_set_colors     :: (handle: u32, rgba: rawptr, count: i32) -> i32 ---
-    native_term_resize         :: (handle: u32, cols: i32, rows: i32, cell_w: i32, cell_h: i32) -> i32 ---
-    native_term_kill           :: (handle: u32) -> i32 ---
-    native_term_poll           :: (handle: u32, out_exit: rawptr) -> u32 ---
-    native_term_paste          :: (handle: u32, text: rawptr, len: i32) -> i32 ---
-    native_term_write          :: (handle: u32, text: rawptr, len: i32) -> i32 ---
-    native_term_key            :: (handle: u32, rl_key: i32, action: i32, mods: i32, utf8: rawptr, utf8_len: i32) -> i32 ---
-    native_term_pointer        :: (handle: u32, x: i32, y: i32, cell_w: i32, cell_h: i32, grid_w: i32, grid_h: i32, down_mask: i32, pressed_mask: i32, released_mask: i32, wheel: i32, mods: i32, flags: i32) -> i32 ---
-    native_term_info           :: (handle: u32, out: rawptr) -> i32 ---
-    native_term_cells          :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
-    native_term_title          :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
-    native_term_copy           :: (handle: u32, out: rawptr, cap: i32) -> i32 ---
-    native_term_pump           :: () -> i32 ---
-    native_term_count          :: () -> i32 ---
-    native_term_wait           :: (timeout_ms: i32) -> i32 ---
-    native_term_set_clipboard  :: (text: rawptr, len: i32) -> void ---
-    native_term_take_clipboard :: (out: rawptr, cap: i32) -> i32 ---
-}
-
 g_term_blink: f32;
 
 term_tick :: (dt: f32) {
@@ -76,87 +55,6 @@ term_blink_phase :: () -> i32 {
 
 term_blink_timer :: () -> f32 {
     return g_term_blink;
-}
-
-term_session_count :: () -> i32 {
-    return native_term_count();
-}
-
-term_pump_io :: () -> bool {
-    return native_term_pump() != 0;
-}
-
-term_wait_ms :: (ms: i32) -> bool {
-    if ms < 1 do ms = 1;
-    return native_term_wait(ms) != 0;
-}
-
-term_spawn :: (cwd: str, shell: str, cols: i32, rows: i32) -> u32 {
-    cwd_ptr := cast(rawptr) null;
-    cwd_len := 0;
-    if cwd.count > 0 {
-        cwd_ptr = cwd.data;
-        cwd_len = cwd.count;
-    }
-    sh_ptr := cast(rawptr) null;
-    sh_len := 0;
-    if shell.count > 0 {
-        sh_ptr = shell.data;
-        sh_len = shell.count;
-    }
-    return native_term_spawn(cwd_ptr, cwd_len, sh_ptr, sh_len, cols, rows);
-}
-
-term_kill :: (handle: u32) -> i32 {
-    if handle == 0 do return -1;
-    return native_term_kill(handle);
-}
-
-term_poll :: (handle: u32) -> (state: u32, exit_code: i32) {
-    code: i32 = 0;
-    if handle == 0 do return 0, 0;
-    st := native_term_poll(handle, &code);
-    return st, code;
-}
-
-term_title :: (handle: u32, allocator := context.temp_allocator) -> str {
-    if handle == 0 do return "";
-    n := native_term_title(handle, null, 0);
-    if n <= 0 do return "";
-    buf := make([] u8, n, allocator);
-    got := native_term_title(handle, buf.data, buf.count);
-    if got <= 0 do return "";
-    if got > buf.count do got = buf.count;
-    return buf[0 .. got];
-}
-
-// Pull an OSC 52 clipboard write into the system clipboard, then cache the
-// system clipboard so a later OSC 52 read can answer without leaving C.
-term_sync_clipboard :: () {
-    if ui.g_ui.headless do return;
-    n := native_term_take_clipboard(null, 0);
-    if n > 0 {
-        buf := make([] u8, n, context.temp_allocator);
-        got := native_term_take_clipboard(buf.data, buf.count);
-        if got > 0 {
-            raylib.SetClipboardText(cptr.make(theme.to_temp_cstr(buf[0 .. got])));
-        }
-    }
-    if native_term_count() <= 0 do return;
-    cp := raylib.GetClipboardText();
-    if cp.data == 0 {
-        native_term_set_clipboard(null, 0);
-        return;
-    }
-    bytes := cptr.extract_str(cp, .[]);
-    if bytes <= 0 {
-        native_term_set_clipboard(null, 0);
-        return;
-    }
-    if bytes > 262144 do bytes = 262144;
-    buf := make([] u8, cast(i32) bytes, context.temp_allocator);
-    cptr.extract_str(cp, buf);
-    native_term_set_clipboard(buf.data, buf.count);
 }
 
 #local
@@ -196,11 +94,11 @@ feed_one :: (handle: u32, key: i32, mods: i32, utf: [] u8, left: &i32) {
         n := left.*;
         ptr := cast(rawptr) null;
         if n > 0 do ptr = utf.data;
-        used := native_term_key(handle, key, action, mods, ptr, n);
+        used := term_key(handle, key, action, mods, ptr, n);
         if used != 0 do left.* = 0;
     }
     if released {
-        native_term_key(handle, key, 0, mods, null, 0);
+        term_key(handle, key, 0, mods, null, 0);
     }
 }
 
@@ -211,10 +109,10 @@ term_feed_keys :: (handle: u32) {
     super := raylib.IsKeyDown(.LEFT_SUPER) || raylib.IsKeyDown(.RIGHT_SUPER);
     if super {
         if raylib.IsKeyPressed(.C) {
-            n := native_term_copy(handle, null, 0);
+            n := term_copy(handle, null, 0);
             if n > 0 {
                 buf := make([] u8, n, context.temp_allocator);
-                got := native_term_copy(handle, buf.data, buf.count);
+                got := term_copy(handle, buf.data, buf.count);
                 if got > 0 {
                     raylib.SetClipboardText(cptr.make(theme.to_temp_cstr(buf[0 .. got])));
                 }
@@ -228,7 +126,7 @@ term_feed_keys :: (handle: u32) {
                     if bytes > 262144 do bytes = 262144;
                     buf := make([] u8, cast(i32) bytes, context.temp_allocator);
                     cptr.extract_str(cp, buf);
-                    native_term_paste(handle, buf.data, buf.count);
+                    term_paste(handle, buf.data, buf.count);
                 }
             }
         }
@@ -275,7 +173,7 @@ term_feed_keys :: (handle: u32) {
     }
 
     if left > 0 {
-        native_term_write(handle, utf.data, left);
+        term_write(handle, utf.data, left);
     }
 }
 
@@ -334,7 +232,7 @@ apply_term_theme :: (handle: u32) {
     cols[16] = mix_rgb(accent, 0xFFFFFFFF, 0.35f);
     cols[17] = mix_rgb(cyan, 0xFFFFFFFF, 0.35f);
     cols[18] = mix_rgb(fg, 0xFFFFFFFF, 0.28f);
-    native_term_set_colors(handle, &cols[0], 19);
+    term_set_colors(handle, &cols[0], 19);
 }
 
 #local
@@ -556,7 +454,7 @@ term_draw_grid :: (handle: u32, x, y, w, h: f32) {
     if rows < 2 do rows = 2;
     if cols > 500 do cols = 500;
     if rows > 200 do rows = 200;
-    native_term_resize(handle, cols, rows, cast(i32) (cw + 0.5f), cast(i32) (ch + 0.5f));
+    term_resize(handle, cols, rows, cast(i32) (cw + 0.5f), cast(i32) (ch + 0.5f));
 
     gx := ui.g_ui.origin_x + x;
     gy := ui.g_ui.origin_y + y;
@@ -591,7 +489,7 @@ term_draw_grid :: (handle: u32, x, y, w, h: f32) {
     if raylib.IsKeyDown(.LEFT_CONTROL) || raylib.IsKeyDown(.RIGHT_CONTROL) do mods |= 2;
     if raylib.IsKeyDown(.LEFT_ALT) || raylib.IsKeyDown(.RIGHT_ALT) do mods |= 4;
 
-    native_term_pointer(
+    term_pointer(
         handle,
         cast(i32) local_x, cast(i32) local_y,
         cast(i32) (cw + 0.5f), cast(i32) (ch + 0.5f),
@@ -602,12 +500,12 @@ term_draw_grid :: (handle: u32, x, y, w, h: f32) {
     apply_term_theme(handle);
 
     info: TermInfo;
-    if native_term_info(handle, &info) != 0 do return;
+    if term_info(handle, &info) != 0 do return;
     if info.cols == 0 || info.rows == 0 do return;
     count := cast(i32) (info.cols * info.rows);
     if count <= 0 || count > 500 * 200 do return;
     cells := make([] TermCell, count, context.temp_allocator);
-    got := native_term_cells(handle, cells.data, cells.count);
+    got := term_cells(handle, cells.data, cells.count);
     if got < count do count = got;
     if count < 0 do return;
 

@@ -1396,140 +1396,76 @@ ONYX_DEF(native_dbg_close, (), ()) {
     return NULL;
 }
 
-// --- Terminal sessions (libghostty-vt + PTY) ---
+// --- Terminal PTY (the VT lives in ghostty-vt.o) ---
 
-ONYX_DEF(native_term_spawn, (PTR, INT, PTR, INT, INT, INT), (INT)) {
+ONYX_DEF(native_pty_open, (PTR, INT, PTR, INT, INT, INT), (INT)) {
     const char *cwd = (const char *)ONYX_PTR(params->data[0].of.i32);
     int cwd_len = params->data[1].of.i32;
     const char *shell = (const char *)ONYX_PTR(params->data[2].of.i32);
     int shell_len = params->data[3].of.i32;
-    int cols = params->data[4].of.i32;
-    int rows = params->data[5].of.i32;
-    results->data[0] = WASM_I32_VAL((int32_t)odit_term_spawn(cwd, cwd_len, shell, shell_len, cols, rows));
+    results->data[0] = WASM_I32_VAL((int32_t)odit_pty_open(
+        cwd, cwd_len, shell, shell_len, params->data[4].of.i32, params->data[5].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_set_colors, (INT, PTR, INT), (INT)) {
-    const uint32_t *rgba = (const uint32_t *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_set_colors((uint32_t)params->data[0].of.i32, rgba, params->data[2].of.i32));
+ONYX_DEF(native_pty_write, (INT, PTR, INT), (INT)) {
+    const uint8_t *data = (const uint8_t *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_pty_write((uint32_t)params->data[0].of.i32, data, params->data[2].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_resize, (INT, INT, INT, INT, INT), (INT)) {
-    int rc = odit_term_resize(
+ONYX_DEF(native_pty_read, (INT, PTR, INT), (INT)) {
+    uint8_t *buf = (uint8_t *)ONYX_PTR(params->data[1].of.i32);
+    results->data[0] = WASM_I32_VAL(odit_pty_read((uint32_t)params->data[0].of.i32, buf, params->data[2].of.i32));
+    return NULL;
+}
+
+ONYX_DEF(native_pty_resize, (INT, INT, INT, INT, INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_pty_resize(
         (uint32_t)params->data[0].of.i32,
-        params->data[1].of.i32,
-        params->data[2].of.i32,
-        params->data[3].of.i32,
-        params->data[4].of.i32);
-    results->data[0] = WASM_I32_VAL(rc);
+        params->data[1].of.i32, params->data[2].of.i32,
+        params->data[3].of.i32, params->data[4].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_kill, (INT), (INT)) {
-    results->data[0] = WASM_I32_VAL(odit_term_kill((uint32_t)params->data[0].of.i32));
+ONYX_DEF(native_pty_close, (INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_pty_close((uint32_t)params->data[0].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_poll, (INT, PTR), (INT)) {
+ONYX_DEF(native_pty_state, (INT, PTR), (INT)) {
     int32_t *out_exit = (int32_t *)ONYX_PTR(params->data[1].of.i32);
-    uint32_t st = odit_term_poll((uint32_t)params->data[0].of.i32, out_exit);
-    results->data[0] = WASM_I32_VAL((int32_t)st);
+    results->data[0] = WASM_I32_VAL((int32_t)odit_pty_state((uint32_t)params->data[0].of.i32, out_exit));
     return NULL;
 }
 
-ONYX_DEF(native_term_paste, (INT, PTR, INT), (INT)) {
-    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_paste((uint32_t)params->data[0].of.i32, text, params->data[2].of.i32));
+ONYX_DEF(native_pty_wait, (INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_pty_wait(params->data[0].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_write, (INT, PTR, INT), (INT)) {
-    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_write((uint32_t)params->data[0].of.i32, text, params->data[2].of.i32));
+ONYX_DEF(native_pty_count, (), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_pty_count());
     return NULL;
 }
 
-ONYX_DEF(native_term_key, (INT, INT, INT, INT, PTR, INT), (INT)) {
-    const uint8_t *utf8 = (const uint8_t *)ONYX_PTR(params->data[4].of.i32);
-    int rc = odit_term_key(
-        (uint32_t)params->data[0].of.i32,
-        params->data[1].of.i32,
-        params->data[2].of.i32,
-        params->data[3].of.i32,
-        utf8,
-        params->data[5].of.i32);
-    results->data[0] = WASM_I32_VAL(rc);
+ONYX_DEF(native_clip_set, (PTR, INT), ()) {
+    odit_clip_set((const uint8_t *)ONYX_PTR(params->data[0].of.i32), params->data[1].of.i32);
     return NULL;
 }
 
-ONYX_DEF(native_term_pointer, (INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT, INT), (INT)) {
-    int rc = odit_term_pointer(
-        (uint32_t)params->data[0].of.i32,
-        params->data[1].of.i32,
-        params->data[2].of.i32,
-        params->data[3].of.i32,
-        params->data[4].of.i32,
-        params->data[5].of.i32,
-        params->data[6].of.i32,
-        params->data[7].of.i32,
-        params->data[8].of.i32,
-        params->data[9].of.i32,
-        params->data[10].of.i32,
-        params->data[11].of.i32,
-        params->data[12].of.i32);
-    results->data[0] = WASM_I32_VAL(rc);
+ONYX_DEF(native_clip_copy, (PTR, INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_clip_copy((uint8_t *)ONYX_PTR(params->data[0].of.i32), params->data[1].of.i32));
     return NULL;
 }
 
-ONYX_DEF(native_term_info, (INT, PTR), (INT)) {
-    OditTermInfo *out = (OditTermInfo *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_info((uint32_t)params->data[0].of.i32, out));
+ONYX_DEF(native_osc_set, (PTR, INT), ()) {
+    odit_osc_set((const uint8_t *)ONYX_PTR(params->data[0].of.i32), params->data[1].of.i32);
     return NULL;
 }
 
-ONYX_DEF(native_term_cells, (INT, PTR, INT), (INT)) {
-    OditTermCell *out = (OditTermCell *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_cells((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
-    return NULL;
-}
-
-ONYX_DEF(native_term_title, (INT, PTR, INT), (INT)) {
-    char *out = (char *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_title((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
-    return NULL;
-}
-
-ONYX_DEF(native_term_copy, (INT, PTR, INT), (INT)) {
-    char *out = (char *)ONYX_PTR(params->data[1].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_copy((uint32_t)params->data[0].of.i32, out, params->data[2].of.i32));
-    return NULL;
-}
-
-ONYX_DEF(native_term_pump, (), (INT)) {
-    results->data[0] = WASM_I32_VAL(odit_term_pump());
-    return NULL;
-}
-
-ONYX_DEF(native_term_count, (), (INT)) {
-    results->data[0] = WASM_I32_VAL(odit_term_count());
-    return NULL;
-}
-
-ONYX_DEF(native_term_wait, (INT), (INT)) {
-    results->data[0] = WASM_I32_VAL(odit_term_wait(params->data[0].of.i32));
-    return NULL;
-}
-
-ONYX_DEF(native_term_set_clipboard, (PTR, INT), ()) {
-    const uint8_t *text = (const uint8_t *)ONYX_PTR(params->data[0].of.i32);
-    odit_term_set_clipboard(text, params->data[1].of.i32);
-    return NULL;
-}
-
-ONYX_DEF(native_term_take_clipboard, (PTR, INT), (INT)) {
-    char *out = (char *)ONYX_PTR(params->data[0].of.i32);
-    results->data[0] = WASM_I32_VAL(odit_term_take_clipboard(out, params->data[1].of.i32));
+ONYX_DEF(native_osc_take, (PTR, INT), (INT)) {
+    results->data[0] = WASM_I32_VAL(odit_osc_take((uint8_t *)ONYX_PTR(params->data[0].of.i32), params->data[1].of.i32));
     return NULL;
 }
 
@@ -1559,23 +1495,17 @@ ONYX_LIBRARY {
     ONYX_FUNC(native_dbg_read)
     ONYX_FUNC(native_dbg_write)
     ONYX_FUNC(native_dbg_close)
-    ONYX_FUNC(native_term_spawn)
-    ONYX_FUNC(native_term_set_colors)
-    ONYX_FUNC(native_term_resize)
-    ONYX_FUNC(native_term_kill)
-    ONYX_FUNC(native_term_poll)
-    ONYX_FUNC(native_term_paste)
-    ONYX_FUNC(native_term_write)
-    ONYX_FUNC(native_term_key)
-    ONYX_FUNC(native_term_pointer)
-    ONYX_FUNC(native_term_info)
-    ONYX_FUNC(native_term_cells)
-    ONYX_FUNC(native_term_title)
-    ONYX_FUNC(native_term_copy)
-    ONYX_FUNC(native_term_pump)
-    ONYX_FUNC(native_term_count)
-    ONYX_FUNC(native_term_wait)
-    ONYX_FUNC(native_term_set_clipboard)
-    ONYX_FUNC(native_term_take_clipboard)
+    ONYX_FUNC(native_pty_open)
+    ONYX_FUNC(native_pty_write)
+    ONYX_FUNC(native_pty_read)
+    ONYX_FUNC(native_pty_resize)
+    ONYX_FUNC(native_pty_close)
+    ONYX_FUNC(native_pty_state)
+    ONYX_FUNC(native_pty_wait)
+    ONYX_FUNC(native_pty_count)
+    ONYX_FUNC(native_clip_set)
+    ONYX_FUNC(native_clip_copy)
+    ONYX_FUNC(native_osc_set)
+    ONYX_FUNC(native_osc_take)
     NULL
 };

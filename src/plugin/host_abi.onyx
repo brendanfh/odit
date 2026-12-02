@@ -1018,12 +1018,13 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
         }
 
         case 102 { // term_resize(handle, cols, rows, cell_w, cell_h) -> i32
-            ret_i32(terminal.native_term_resize(arg_u32(0), cast(i32) arg_u32(1), cast(i32) arg_u32(2), cast(i32) arg_u32(3), cast(i32) arg_u32(4)));
+            ret_i32(terminal.term_resize(arg_u32(0), cast(i32) arg_u32(1), cast(i32) arg_u32(2), cast(i32) arg_u32(3), cast(i32) arg_u32(4)));
         }
 
         case 103 { // term_poll(handle, out_exit_ptr) -> state
+            st: u32 = 0;
             code: i32 = 0;
-            st := terminal.native_term_poll(arg_u32(0), &code);
+            st, code = terminal.term_poll(arg_u32(0));
             out_ptr := arg_u32(1);
             if out_ptr != 0 do wasm_plugin_mem_write(handle, out_ptr, &code, 4);
             ret_u32(st);
@@ -1038,7 +1039,7 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             if txt.count <= 0 {
                 ret_i32(0);
             } else {
-                ret_i32(terminal.native_term_paste(arg_u32(0), txt.data, txt.count));
+                ret_i32(terminal.term_paste(arg_u32(0), txt.data, txt.count));
             }
         }
 

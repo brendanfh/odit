@@ -1,7 +1,7 @@
 // =============================================================================
 // ODIT Plugin: Terminal (`build/plugins/terminal.wasm`)
 // =============================================================================
-// Tabs and chrome only. The PTY, libghostty-vt grid, and keyboard capture
+// Tabs and chrome only. The PTY, ghostty-vt grid, and keyboard capture
 // live in the host. Ctrl+` focuses this pane; while it is focused, keys go
 // to the shell except Ctrl+P, Ctrl+Tab, and Ctrl+`.
 
