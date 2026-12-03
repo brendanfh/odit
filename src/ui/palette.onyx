@@ -23,6 +23,8 @@ CommandPalette :: struct {
     selected:    i32;
     commands:    [..] CommandEntry;
     filtered:    [..] i32; // indices into `commands`
+    mouse_x:     f32;      // last pointer position that was allowed to move the highlight
+    mouse_y:     f32;
 }
 
 palette_init :: (p: &CommandPalette) {
@@ -66,9 +68,27 @@ palette_open :: (p: &CommandPalette) {
     p.open      = true;
     p.query_len = 0;
     p.selected  = 0;
+    // A cursor already sitting on a row must not steal the keyboard highlight
+    // until the pointer actually moves.
+    m := raylib.GetMousePosition();
+    p.mouse_x = m.x;
+    p.mouse_y = m.y;
     // Drain stray keypress chars (e.g. 'p' from Ctrl+P)
     while raylib.GetCharPressed() > 0 {}
     palette_refilter(p);
+}
+
+#local
+pointer_moved :: (anchor_x, anchor_y: &f32) -> bool {
+    m := raylib.GetMousePosition();
+    dx := m.x - *anchor_x;
+    dy := m.y - *anchor_y;
+    if dx < 0.0f do dx = -dx;
+    if dy < 0.0f do dy = -dy;
+    if dx < 1.0f && dy < 1.0f do return false;
+    *anchor_x = m.x;
+    *anchor_y = m.y;
+    return true;
 }
 
 palette_close :: (p: &CommandPalette) {
@@ -166,6 +186,7 @@ palette_update_and_draw :: (p: &CommandPalette, screen_w, screen_h: f32) -> &Com
     py: f32 = 64.0f;
 
     mpos := raylib.GetMousePosition();
+    pointer_moved_now := pointer_moved(&p.mouse_x, &p.mouse_y);
     if raylib.IsMouseButtonPressed(.LEFT) {
         if mpos.x < px || mpos.x > (px + pw) || mpos.y < py || mpos.y > (py + ph) {
             palette_close(p);
@@ -200,7 +221,7 @@ palette_update_and_draw :: (p: &CommandPalette, screen_w, screen_h: f32) -> &Com
             ry := list_y + cast(f32) r * row_h;
 
             hov := mpos.x >= (px + 8.0f) && mpos.x <= (px + pw - 8.0f) && mpos.y >= ry && mpos.y < (ry + row_h);
-            if hov do p.selected = r;
+            if hov && pointer_moved_now do p.selected = r;
 
             is_sel := r == p.selected;
             if is_sel {

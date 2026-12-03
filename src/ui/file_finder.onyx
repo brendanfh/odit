@@ -25,6 +25,8 @@ FileFinder :: struct {
     selected:  i32;
     files:     [..] str;
     matches:   [..] FileMatch;
+    mouse_x:   f32; // last pointer position that was allowed to move the highlight
+    mouse_y:   f32;
 }
 
 finder_init :: (f: &FileFinder) {
@@ -39,6 +41,9 @@ finder_open :: (f: &FileFinder, workspace_root: str) {
     f.open      = true;
     f.query_len = 0;
     f.selected  = 0;
+    m := raylib.GetMousePosition();
+    f.mouse_x = m.x;
+    f.mouse_y = m.y;
     while raylib.GetCharPressed() > 0 {}
 
     for s in f.files do str.free(s);
@@ -53,6 +58,19 @@ finder_open :: (f: &FileFinder, workspace_root: str) {
 
 finder_close :: (f: &FileFinder) {
     f.open = false;
+}
+
+#local
+pointer_moved :: (anchor_x, anchor_y: &f32) -> bool {
+    m := raylib.GetMousePosition();
+    dx := m.x - *anchor_x;
+    dy := m.y - *anchor_y;
+    if dx < 0.0f do dx = -dx;
+    if dy < 0.0f do dy = -dy;
+    if dx < 1.0f && dy < 1.0f do return false;
+    *anchor_x = m.x;
+    *anchor_y = m.y;
+    return true;
 }
 
 #local
@@ -190,6 +208,7 @@ finder_update_and_draw :: (f: &FileFinder, screen_w, screen_h: f32) -> str {
     py: f32 = 64.0f;
 
     mpos := raylib.GetMousePosition();
+    pointer_moved_now := pointer_moved(&f.mouse_x, &f.mouse_y);
     if raylib.IsMouseButtonPressed(.LEFT) {
         if mpos.x < px || mpos.x > (px + pw) || mpos.y < py || mpos.y > (py + ph) {
             finder_close(f);
@@ -234,7 +253,7 @@ finder_update_and_draw :: (f: &FileFinder, screen_w, screen_h: f32) -> str {
             ry := list_y + cast(f32) r * row_h;
 
             hov := mpos.x >= (px + 8.0f) && mpos.x <= (px + pw - 8.0f) && mpos.y >= ry && mpos.y < (ry + row_h);
-            if hov do f.selected = mi;
+            if hov && pointer_moved_now do f.selected = mi;
 
             if mi == f.selected {
                 theme.draw_rect(px + 8.0f, ry, pw - 16.0f, row_h - 2.0f, theme.get_color(.BgSelection), 4.0f);
