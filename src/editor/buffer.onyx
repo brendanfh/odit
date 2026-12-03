@@ -20,14 +20,26 @@ UndoSnapshot :: struct {
     col:  i32;
 }
 
-TextBuffer :: struct {
-    path:            str;
-    lines:           [..] [..] u8;
-    cursor_line:     i32; // 0-based
-    cursor_col:      i32; // 0-based byte/char column
+// Caret and selection belong to a view. Documents share one TextBuffer.
+Caret :: struct {
+    line:            i32; // 0-based
+    col:             i32; // 0-based byte column
     has_sel:         bool;
     sel_anchor_line: i32;
     sel_anchor_col:  i32;
+}
+
+caret_init :: (caret: &Caret) {
+    caret.line            = 0;
+    caret.col             = 0;
+    caret.has_sel         = false;
+    caret.sel_anchor_line = 0;
+    caret.sel_anchor_col  = 0;
+}
+
+TextBuffer :: struct {
+    path:            str;
+    lines:           [..] [..] u8;
     version:         u32;
     dirty:           bool;
 
@@ -43,11 +55,6 @@ buffer_init :: (b: &TextBuffer) {
     b.undo_stack      = make([..] UndoSnapshot);
     b.redo_stack      = make([..] UndoSnapshot);
     b.gutter_markers  = make([..] GutterMarker);
-    b.cursor_line     = 0;
-    b.cursor_col      = 0;
-    b.has_sel         = false;
-    b.sel_anchor_line = 0;
-    b.sel_anchor_col  = 0;
     b.version         = 1;
     b.dirty           = false;
 
@@ -63,7 +70,23 @@ buffer_clear_lines :: (b: &TextBuffer) {
     Array.clear(&b.lines);
 }
 
-buffer_set_text :: (b: &TextBuffer, text: str) {
+buffer_free :: (b: &TextBuffer) {
+    buffer_clear_lines(b);
+    clear_snapshot_stack(&b.undo_stack);
+    clear_snapshot_stack(&b.redo_stack);
+    for &m in b.gutter_markers {
+        if m.path.count > 0 do str.free(m.path);
+    }
+    Array.clear(&b.gutter_markers);
+    if b.path.count > 0 do str.free(b.path);
+    b.path = "";
+    delete(&b.lines);
+    delete(&b.undo_stack);
+    delete(&b.redo_stack);
+    delete(&b.gutter_markers);
+}
+
+buffer_set_text :: (b: &TextBuffer, caret: &Caret, text: str) {
     buffer_clear_lines(b);
 
     start := 0;
@@ -89,9 +112,9 @@ buffer_set_text :: (b: &TextBuffer, text: str) {
         b.lines << empty;
     }
 
-    b.cursor_line = 0;
-    b.cursor_col  = 0;
-    b.has_sel     = false;
+    caret.line = 0;
+    caret.col  = 0;
+    caret.has_sel     = false;
     b.version += 1;
 }
 
@@ -127,22 +150,22 @@ buffer_byte_len :: (b: &TextBuffer) -> i32 {
     return total;
 }
 
-buffer_cursor_byte_offset :: (b: &TextBuffer) -> u32 {
+buffer_cursor_byte_offset :: (b: &TextBuffer, caret: &Caret) -> u32 {
     off: u32 = 0;
-    for i in 0 .. b.cursor_line {
+    for i in 0 .. caret.line {
         if i < b.lines.count {
             off += cast(u32) b.lines[i].count + 1;
         }
     }
-    off += cast(u32) b.cursor_col;
+    off += cast(u32) caret.col;
     return off;
 }
 
-buffer_get_abi_cursor :: (b: &TextBuffer) -> abi.EditorCursor {
-    off := buffer_cursor_byte_offset(b);
+buffer_get_abi_cursor :: (b: &TextBuffer, caret: &Caret) -> abi.EditorCursor {
+    off := buffer_cursor_byte_offset(b, caret);
     return .{
-        line           = cast(u32) (b.cursor_line + 1),
-        column         = cast(u32) (b.cursor_col + 1),
+        line           = cast(u32) (caret.line + 1),
+        column         = cast(u32) (caret.col + 1),
         byte_offset    = off,
         sel_start      = off,
         sel_end        = off,
@@ -159,7 +182,7 @@ clear_snapshot_stack :: (stack: &[..] UndoSnapshot) {
     Array.clear(stack);
 }
 
-buffer_load_file :: (b: &TextBuffer, path: str) -> bool {
+buffer_load_file :: (b: &TextBuffer, caret: &Caret, path: str) -> bool {
     contents := os.get_contents(path);
     if contents.data == null && !os.file_exists(path) {
         return false;
@@ -169,7 +192,7 @@ buffer_load_file :: (b: &TextBuffer, path: str) -> bool {
     b.path = str.copy(path);
     clear_snapshot_stack(&b.undo_stack);
     clear_snapshot_stack(&b.redo_stack);
-    buffer_set_text(b, contents);
+    buffer_set_text(b, caret, contents);
     b.dirty = false;
     return true;
 }
@@ -185,7 +208,7 @@ buffer_save_file :: (b: &TextBuffer) -> bool {
     return false;
 }
 
-buffer_push_undo :: (b: &TextBuffer) {
+buffer_push_undo :: (b: &TextBuffer, caret: &Caret) {
     clear_snapshot_stack(&b.redo_stack);
     if b.undo_stack.count >= 128 {
         oldest := b.undo_stack[0];
@@ -194,184 +217,184 @@ buffer_push_undo :: (b: &TextBuffer) {
     }
     b.undo_stack << .{
         text = buffer_to_string(b, context.allocator),
-        line = b.cursor_line,
-        col  = b.cursor_col,
+        line = caret.line,
+        col  = caret.col,
     };
 }
 
-buffer_undo :: (b: &TextBuffer) -> bool {
+buffer_undo :: (b: &TextBuffer, caret: &Caret) -> bool {
     if b.undo_stack.count == 0 do return false;
     // Save current state onto redo stack
     b.redo_stack << .{
         text = buffer_to_string(b, context.allocator),
-        line = b.cursor_line,
-        col  = b.cursor_col,
+        line = caret.line,
+        col  = caret.col,
     };
     snap := b.undo_stack[b.undo_stack.count - 1];
     Array.pop(&b.undo_stack);
-    buffer_set_text(b, snap.text);
+    buffer_set_text(b, caret, snap.text);
     if snap.text.data != null && snap.text.count > 0 do str.free(snap.text);
-    b.cursor_line = snap.line;
-    b.cursor_col  = snap.col;
-    buffer_clamp_cursor(b);
+    caret.line = snap.line;
+    caret.col  = snap.col;
+    buffer_clamp_cursor(b, caret);
     b.dirty = true;
     return true;
 }
 
-buffer_redo :: (b: &TextBuffer) -> bool {
+buffer_redo :: (b: &TextBuffer, caret: &Caret) -> bool {
     if b.redo_stack.count == 0 do return false;
     // Save current state onto undo stack
     b.undo_stack << .{
         text = buffer_to_string(b, context.allocator),
-        line = b.cursor_line,
-        col  = b.cursor_col,
+        line = caret.line,
+        col  = caret.col,
     };
     snap := b.redo_stack[b.redo_stack.count - 1];
     Array.pop(&b.redo_stack);
-    buffer_set_text(b, snap.text);
+    buffer_set_text(b, caret, snap.text);
     if snap.text.data != null && snap.text.count > 0 do str.free(snap.text);
-    b.cursor_line = snap.line;
-    b.cursor_col  = snap.col;
-    buffer_clamp_cursor(b);
+    caret.line = snap.line;
+    caret.col  = snap.col;
+    buffer_clamp_cursor(b, caret);
     b.dirty = true;
     return true;
 }
 
-buffer_clamp_cursor :: (b: &TextBuffer) {
+buffer_clamp_cursor :: (b: &TextBuffer, caret: &Caret) {
     if b.lines.count == 0 {
         empty := make([..] u8);
         b.lines << empty;
     }
-    if b.cursor_line < 0 do b.cursor_line = 0;
-    if b.cursor_line >= b.lines.count do b.cursor_line = b.lines.count - 1;
-    max_col := b.lines[b.cursor_line].count;
-    if b.cursor_col < 0 do b.cursor_col = 0;
-    if b.cursor_col > max_col do b.cursor_col = max_col;
+    if caret.line < 0 do caret.line = 0;
+    if caret.line >= b.lines.count do caret.line = b.lines.count - 1;
+    max_col := b.lines[caret.line].count;
+    if caret.col < 0 do caret.col = 0;
+    if caret.col > max_col do caret.col = max_col;
 }
 
-buffer_set_cursor_1based :: (b: &TextBuffer, line: i32, col: i32) {
-    b.cursor_line = line - 1;
-    b.cursor_col  = col - 1;
-    buffer_clamp_cursor(b);
+buffer_set_cursor_1based :: (b: &TextBuffer, caret: &Caret, line: i32, col: i32) {
+    caret.line = line - 1;
+    caret.col  = col - 1;
+    buffer_clamp_cursor(b, caret);
 }
 
-buffer_insert_char :: (b: &TextBuffer, ch: u8) {
-    buffer_clamp_cursor(b);
-    ln := &b.lines[b.cursor_line];
-    Array.insert(ln, b.cursor_col, ch);
-    b.cursor_col += 1;
+buffer_insert_char :: (b: &TextBuffer, caret: &Caret, ch: u8) {
+    buffer_clamp_cursor(b, caret);
+    ln := &b.lines[caret.line];
+    Array.insert(ln, caret.col, ch);
+    caret.col += 1;
     b.dirty = true;
     b.version += 1;
 }
 
-buffer_insert_newline :: (b: &TextBuffer, auto_indent: bool = true) {
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
+buffer_insert_newline :: (b: &TextBuffer, caret: &Caret, auto_indent: bool = true) {
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
 
-    cur := &b.lines[b.cursor_line];
+    cur := &b.lines[caret.line];
     // Preserve leading whitespace indentation when auto_indent is enabled
     indent := 0;
     if auto_indent {
-        while indent < cur.count && indent < b.cursor_col && (cur.data[indent] == ' ' || cur.data[indent] == '\t') {
+        while indent < cur.count && indent < caret.col && (cur.data[indent] == ' ' || cur.data[indent] == '\t') {
             indent += 1;
         }
     }
 
-    new_ln := make([..] u8, indent + (cur.count - b.cursor_col) + 8);
+    new_ln := make([..] u8, indent + (cur.count - caret.col) + 8);
     for i in 0 .. indent do new_ln << cur.data[i];
-    for i in b.cursor_col .. cur.count do new_ln << cur.data[i];
+    for i in caret.col .. cur.count do new_ln << cur.data[i];
 
-    cur.count = b.cursor_col;
-    Array.insert(&b.lines, b.cursor_line + 1, new_ln);
-    b.cursor_line += 1;
-    b.cursor_col = indent;
+    cur.count = caret.col;
+    Array.insert(&b.lines, caret.line + 1, new_ln);
+    caret.line += 1;
+    caret.col = indent;
     b.dirty = true;
     b.version += 1;
 }
 
-buffer_backspace :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    if b.cursor_col > 0 {
-        ln := &b.lines[b.cursor_line];
-        Array.remove_at(ln, b.cursor_col - 1);
-        b.cursor_col -= 1;
+buffer_backspace :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    if caret.col > 0 {
+        ln := &b.lines[caret.line];
+        Array.remove_at(ln, caret.col - 1);
+        caret.col -= 1;
         b.dirty = true;
         b.version += 1;
-    } elseif b.cursor_line > 0 {
-        buffer_push_undo(b);
-        prev := &b.lines[b.cursor_line - 1];
-        cur  := &b.lines[b.cursor_line];
+    } elseif caret.line > 0 {
+        buffer_push_undo(b, caret);
+        prev := &b.lines[caret.line - 1];
+        cur  := &b.lines[caret.line];
         join_col := prev.count;
         for i in 0 .. cur.count do *prev << cur.data[i];
         delete(cur);
-        Array.remove_at(&b.lines, b.cursor_line);
-        b.cursor_line -= 1;
-        b.cursor_col = join_col;
+        Array.remove_at(&b.lines, caret.line);
+        caret.line -= 1;
+        caret.col = join_col;
         b.dirty = true;
         b.version += 1;
     }
 }
 
-buffer_delete_char :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    ln := &b.lines[b.cursor_line];
-    if b.cursor_col < ln.count {
-        Array.remove_at(ln, b.cursor_col);
+buffer_delete_char :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    ln := &b.lines[caret.line];
+    if caret.col < ln.count {
+        Array.remove_at(ln, caret.col);
         b.dirty = true;
         b.version += 1;
-    } elseif b.cursor_line + 1 < b.lines.count {
-        buffer_push_undo(b);
-        next := &b.lines[b.cursor_line + 1];
+    } elseif caret.line + 1 < b.lines.count {
+        buffer_push_undo(b, caret);
+        next := &b.lines[caret.line + 1];
         for i in 0 .. next.count do *ln << next.data[i];
         delete(next);
-        Array.remove_at(&b.lines, b.cursor_line + 1);
+        Array.remove_at(&b.lines, caret.line + 1);
         b.dirty = true;
         b.version += 1;
     }
 }
 
-buffer_delete_line :: (b: &TextBuffer) {
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
+buffer_delete_line :: (b: &TextBuffer, caret: &Caret) {
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
     if b.lines.count <= 1 {
         b.lines[0].count = 0;
-        b.cursor_col = 0;
+        caret.col = 0;
     } else {
-        delete(&b.lines[b.cursor_line]);
-        Array.remove_at(&b.lines, b.cursor_line);
-        buffer_clamp_cursor(b);
+        delete(&b.lines[caret.line]);
+        Array.remove_at(&b.lines, caret.line);
+        buffer_clamp_cursor(b, caret);
     }
     b.dirty = true;
     b.version += 1;
 }
 
-buffer_clear_selection :: (b: &TextBuffer) {
-    b.has_sel = false;
+buffer_clear_selection :: (b: &TextBuffer, caret: &Caret) {
+    caret.has_sel = false;
 }
 
-buffer_start_selection :: (b: &TextBuffer) {
-    if !b.has_sel {
-        b.has_sel         = true;
-        b.sel_anchor_line = b.cursor_line;
-        b.sel_anchor_col  = b.cursor_col;
+buffer_start_selection :: (b: &TextBuffer, caret: &Caret) {
+    if !caret.has_sel {
+        caret.has_sel         = true;
+        caret.sel_anchor_line = caret.line;
+        caret.sel_anchor_col  = caret.col;
     }
 }
 
-buffer_select_all :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    b.has_sel         = true;
-    b.sel_anchor_line = 0;
-    b.sel_anchor_col  = 0;
-    b.cursor_line     = b.lines.count - 1;
-    b.cursor_col      = b.lines[b.cursor_line].count;
+buffer_select_all :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    caret.has_sel         = true;
+    caret.sel_anchor_line = 0;
+    caret.sel_anchor_col  = 0;
+    caret.line     = b.lines.count - 1;
+    caret.col      = b.lines[caret.line].count;
 }
 
-buffer_get_selection_bounds :: (b: &TextBuffer) -> (sl: i32, sc: i32, el: i32, ec: i32, active: bool) {
-    if !b.has_sel do return 0, 0, 0, 0, false;
-    al := b.sel_anchor_line;
-    ac := b.sel_anchor_col;
-    cl := b.cursor_line;
-    cc := b.cursor_col;
+buffer_get_selection_bounds :: (b: &TextBuffer, caret: &Caret) -> (sl: i32, sc: i32, el: i32, ec: i32, active: bool) {
+    if !caret.has_sel do return 0, 0, 0, 0, false;
+    al := caret.sel_anchor_line;
+    ac := caret.sel_anchor_col;
+    cl := caret.line;
+    cc := caret.col;
     if al < 0 do al = 0;
     if al >= b.lines.count do al = b.lines.count - 1;
     if ac < 0 do ac = 0;
@@ -383,12 +406,12 @@ buffer_get_selection_bounds :: (b: &TextBuffer) -> (sl: i32, sc: i32, el: i32, e
     return cl, cc, al, ac, true;
 }
 
-buffer_get_selected_text :: (b: &TextBuffer, allocator := context.temp_allocator) -> str {
-    buffer_clamp_cursor(b);
-    sl, sc, el, ec, active := buffer_get_selection_bounds(b);
+buffer_get_selected_text :: (b: &TextBuffer, caret: &Caret, allocator := context.temp_allocator) -> str {
+    buffer_clamp_cursor(b, caret);
+    sl, sc, el, ec, active := buffer_get_selection_bounds(b, caret);
     if !active {
         // VS Code-style fallback: copy current line + newline when no selection is active
-        ln := &b.lines[b.cursor_line];
+        ln := &b.lines[caret.line];
         out := make([..] u8, ln.count + 2, allocator);
         for i in 0 .. ln.count do out << ln.data[i];
         out << '\n';
@@ -413,12 +436,12 @@ buffer_get_selected_text :: (b: &TextBuffer, allocator := context.temp_allocator
     return str.{ out.data, out.count };
 }
 
-buffer_delete_selection :: (b: &TextBuffer) -> bool {
-    buffer_clamp_cursor(b);
-    sl, sc, el, ec, active := buffer_get_selection_bounds(b);
+buffer_delete_selection :: (b: &TextBuffer, caret: &Caret) -> bool {
+    buffer_clamp_cursor(b, caret);
+    sl, sc, el, ec, active := buffer_get_selection_bounds(b, caret);
     if !active do return false;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     if sl == el {
         ln := &b.lines[sl];
         del_n := ec - sc;
@@ -436,19 +459,19 @@ buffer_delete_selection :: (b: &TextBuffer) -> bool {
             Array.remove_at(&b.lines, sl + 1);
         }
     }
-    b.cursor_line = sl;
-    b.cursor_col  = sc;
-    b.has_sel     = false;
+    caret.line = sl;
+    caret.col  = sc;
+    caret.has_sel     = false;
     b.dirty       = true;
     b.version    += 1;
     return true;
 }
 
-buffer_insert_text :: (b: &TextBuffer, text: str) {
+buffer_insert_text :: (b: &TextBuffer, caret: &Caret, text: str) {
     if text.count == 0 do return;
-    buffer_clamp_cursor(b);
-    if !buffer_delete_selection(b) {
-        buffer_push_undo(b);
+    buffer_clamp_cursor(b, caret);
+    if !buffer_delete_selection(b, caret) {
+        buffer_push_undo(b, caret);
     }
 
     // Split text by `\n` (stripping `\r`) and insert cleanly at cursor
@@ -456,23 +479,23 @@ buffer_insert_text :: (b: &TextBuffer, text: str) {
         c := text[i];
         if c == '\r' do continue;
         if c == '\n' {
-            cur := &b.lines[b.cursor_line];
-            new_ln := make([..] u8, (cur.count - b.cursor_col) + 8);
-            for k in b.cursor_col .. cur.count do new_ln << cur.data[k];
-            cur.count = b.cursor_col;
-            Array.insert(&b.lines, b.cursor_line + 1, new_ln);
-            b.cursor_line += 1;
-            b.cursor_col   = 0;
+            cur := &b.lines[caret.line];
+            new_ln := make([..] u8, (cur.count - caret.col) + 8);
+            for k in caret.col .. cur.count do new_ln << cur.data[k];
+            cur.count = caret.col;
+            Array.insert(&b.lines, caret.line + 1, new_ln);
+            caret.line += 1;
+            caret.col   = 0;
         } elseif c == '\t' {
-            ln := &b.lines[b.cursor_line];
+            ln := &b.lines[caret.line];
             for _ in 0 .. 4 {
-                Array.insert(ln, b.cursor_col, ' ');
-                b.cursor_col += 1;
+                Array.insert(ln, caret.col, ' ');
+                caret.col += 1;
             }
         } elseif c >= 32 {
-            ln := &b.lines[b.cursor_line];
-            Array.insert(ln, b.cursor_col, c);
-            b.cursor_col += 1;
+            ln := &b.lines[caret.line];
+            Array.insert(ln, caret.col, c);
+            caret.col += 1;
         }
     }
     b.dirty    = true;
@@ -561,7 +584,7 @@ buffer_get_range_text :: (b: &TextBuffer, sl, sc, el, ec: i32, allocator := cont
 }
 
 /// Delete range [sl:sc, el:ec). Leaves cursor at (l0, c0).
-buffer_delete_range :: (b: &TextBuffer, sl, sc, el, ec: i32, push_undo: bool = true) -> bool {
+buffer_delete_range :: (b: &TextBuffer, caret: &Caret, sl, sc, el, ec: i32, push_undo: bool = true) -> bool {
     if b.lines.count == 0 do return false;
     l0 := sl; c0 := sc; l1 := el; c1 := ec;
     if l0 < 0 do l0 = 0;
@@ -575,7 +598,7 @@ buffer_delete_range :: (b: &TextBuffer, sl, sc, el, ec: i32, push_undo: bool = t
     if c1 > b.lines[l1].count do c1 = b.lines[l1].count;
     if l0 == l1 && c0 == c1 do return false;
 
-    if push_undo do buffer_push_undo(b);
+    if push_undo do buffer_push_undo(b, caret);
     if l0 == l1 {
         ln := &b.lines[l0];
         del_n := c1 - c0;
@@ -592,9 +615,9 @@ buffer_delete_range :: (b: &TextBuffer, sl, sc, el, ec: i32, push_undo: bool = t
             Array.remove_at(&b.lines, l0 + 1);
         }
     }
-    b.cursor_line = l0;
-    b.cursor_col  = c0;
-    b.has_sel     = false;
+    caret.line = l0;
+    caret.col  = c0;
+    caret.has_sel     = false;
     b.dirty       = true;
     b.version    += 1;
     return true;
@@ -619,7 +642,7 @@ buffer_yank_lines_range :: (b: &TextBuffer, start_line, end_line: i32, allocator
 }
 
 /// Delete whole lines [start_line ..= end_line].
-buffer_delete_lines_range :: (b: &TextBuffer, start_line, end_line: i32, push_undo: bool = true) {
+buffer_delete_lines_range :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32, push_undo: bool = true) {
     if b.lines.count == 0 do return;
     l0 := start_line;
     l1 := end_line;
@@ -627,42 +650,42 @@ buffer_delete_lines_range :: (b: &TextBuffer, start_line, end_line: i32, push_un
     if l0 < 0 do l0 = 0;
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
 
-    if push_undo do buffer_push_undo(b);
+    if push_undo do buffer_push_undo(b, caret);
     count := l1 - l0 + 1;
     if count >= b.lines.count {
         buffer_clear_lines(b);
         empty := make([..] u8);
         b.lines << empty;
-        b.cursor_line = 0;
-        b.cursor_col  = 0;
+        caret.line = 0;
+        caret.col  = 0;
     } else {
         for _ in 0 .. count {
             delete(&b.lines[l0]);
             Array.remove_at(&b.lines, l0);
         }
-        b.cursor_line = l0;
-        buffer_clamp_cursor(b);
-        b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+        caret.line = l0;
+        buffer_clamp_cursor(b, caret);
+        caret.col = buffer_line_first_non_ws(b, caret.line);
     }
-    b.has_sel  = false;
+    caret.has_sel  = false;
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Replace character under cursor (for `r<ch>`).
-buffer_replace_char :: (b: &TextBuffer, ch: u8) -> bool {
-    buffer_clamp_cursor(b);
-    ln := &b.lines[b.cursor_line];
-    if b.cursor_col >= ln.count do return false;
-    buffer_push_undo(b);
-    ln.data[b.cursor_col] = ch;
+buffer_replace_char :: (b: &TextBuffer, caret: &Caret, ch: u8) -> bool {
+    buffer_clamp_cursor(b, caret);
+    ln := &b.lines[caret.line];
+    if caret.col >= ln.count do return false;
+    buffer_push_undo(b, caret);
+    ln.data[caret.col] = ch;
     b.dirty    = true;
     b.version += 1;
     return true;
 }
 
 /// Replace all non-newline characters in [sl:sc, el:ec) with `ch`.
-buffer_replace_range_with_char :: (b: &TextBuffer, sl, sc, el, ec: i32, ch: u8) -> bool {
+buffer_replace_range_with_char :: (b: &TextBuffer, caret: &Caret, sl, sc, el, ec: i32, ch: u8) -> bool {
     if b.lines.count == 0 do return false;
     l0 := sl; c0 := sc; l1 := el; c1 := ec;
     if l0 > l1 || (l0 == l1 && c0 > c1) {
@@ -672,7 +695,7 @@ buffer_replace_range_with_char :: (b: &TextBuffer, sl, sc, el, ec: i32, ch: u8) 
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     if l0 == l1 && c0 == c1 do return false;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for li in l0 .. (l1 + 1) {
         ln := &b.lines[li];
         s := c0 if li == l0 else 0;
@@ -689,7 +712,7 @@ buffer_replace_range_with_char :: (b: &TextBuffer, sl, sc, el, ec: i32, ch: u8) 
 }
 
 /// Join lines [start_line ..= end_line] (or start_line with start_line+1 if start_line == end_line).
-buffer_join_lines :: (b: &TextBuffer, start_line, end_line: i32) {
+buffer_join_lines :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32) {
     if b.lines.count <= 1 do return;
     l0 := start_line;
     l1 := end_line;
@@ -699,7 +722,7 @@ buffer_join_lines :: (b: &TextBuffer, start_line, end_line: i32) {
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     if l0 >= l1 do return;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     base := &b.lines[l0];
     join_col := base.count;
     for _ in 0 .. (l1 - l0) {
@@ -720,16 +743,16 @@ buffer_join_lines :: (b: &TextBuffer, start_line, end_line: i32) {
         delete(next);
         Array.remove_at(&b.lines, l0 + 1);
     }
-    b.cursor_line = l0;
-    b.cursor_col  = join_col;
-    buffer_clamp_cursor(b);
-    b.has_sel  = false;
+    caret.line = l0;
+    caret.col  = join_col;
+    buffer_clamp_cursor(b, caret);
+    caret.has_sel  = false;
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Indent lines [start_line ..= end_line] by `tab_size` spaces.
-buffer_indent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
+buffer_indent_lines :: (b: &TextBuffer, caret: &Caret, start_line, end_line, tab_size: i32) {
     if b.lines.count == 0 do return;
     l0 := start_line;
     l1 := end_line;
@@ -738,7 +761,7 @@ buffer_indent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     spaces := tab_size if tab_size >= 1 else 4;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for li in l0 .. (l1 + 1) {
         ln := &b.lines[li];
         if ln.count == 0 do continue;
@@ -746,19 +769,19 @@ buffer_indent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
             Array.insert(ln, 0, ' ');
         }
     }
-    if b.cursor_line >= l0 && b.cursor_line <= l1 {
-        b.cursor_col += spaces;
+    if caret.line >= l0 && caret.line <= l1 {
+        caret.col += spaces;
     }
-    if b.has_sel && b.sel_anchor_line >= l0 && b.sel_anchor_line <= l1 {
-        b.sel_anchor_col += spaces;
+    if caret.has_sel && caret.sel_anchor_line >= l0 && caret.sel_anchor_line <= l1 {
+        caret.sel_anchor_col += spaces;
     }
-    buffer_clamp_cursor(b);
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Dedent lines [start_line ..= end_line] by up to `tab_size` leading spaces (or 1 tab).
-buffer_dedent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
+buffer_dedent_lines :: (b: &TextBuffer, caret: &Caret, start_line, end_line, tab_size: i32) {
     if b.lines.count == 0 do return;
     l0 := start_line;
     l1 := end_line;
@@ -767,7 +790,7 @@ buffer_dedent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     spaces := tab_size if tab_size >= 1 else 4;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for li in l0 .. (l1 + 1) {
         ln := &b.lines[li];
         removed := 0;
@@ -780,60 +803,60 @@ buffer_dedent_lines :: (b: &TextBuffer, start_line, end_line, tab_size: i32) {
                 removed += 1;
             }
         }
-        if li == b.cursor_line {
-            b.cursor_col -= removed;
-            if b.cursor_col < 0 do b.cursor_col = 0;
+        if li == caret.line {
+            caret.col -= removed;
+            if caret.col < 0 do caret.col = 0;
         }
-        if b.has_sel && li == b.sel_anchor_line {
-            b.sel_anchor_col -= removed;
-            if b.sel_anchor_col < 0 do b.sel_anchor_col = 0;
+        if caret.has_sel && li == caret.sel_anchor_line {
+            caret.sel_anchor_col -= removed;
+            if caret.sel_anchor_col < 0 do caret.sel_anchor_col = 0;
         }
     }
-    buffer_clamp_cursor(b);
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Move lines [start_line ..= end_line] up by 1 line (Alt+Up).
-buffer_move_lines_up :: (b: &TextBuffer, start_line, end_line: i32) -> bool {
+buffer_move_lines_up :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32) -> bool {
     l0 := start_line;
     l1 := end_line;
     if l0 > l1 { t := l0; l0 = l1; l1 = t; }
     if l0 <= 0 || l1 >= b.lines.count do return false;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     above := b.lines[l0 - 1];
     Array.remove_at(&b.lines, l0 - 1);
     Array.insert(&b.lines, l1, above);
-    b.cursor_line -= 1;
-    if b.has_sel do b.sel_anchor_line -= 1;
-    buffer_clamp_cursor(b);
+    caret.line -= 1;
+    if caret.has_sel do caret.sel_anchor_line -= 1;
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
     return true;
 }
 
 /// Move lines [start_line ..= end_line] down by 1 line (Alt+Down).
-buffer_move_lines_down :: (b: &TextBuffer, start_line, end_line: i32) -> bool {
+buffer_move_lines_down :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32) -> bool {
     l0 := start_line;
     l1 := end_line;
     if l0 > l1 { t := l0; l0 = l1; l1 = t; }
     if l0 < 0 || l1 + 1 >= b.lines.count do return false;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     below := b.lines[l1 + 1];
     Array.remove_at(&b.lines, l1 + 1);
     Array.insert(&b.lines, l0, below);
-    b.cursor_line += 1;
-    if b.has_sel do b.sel_anchor_line += 1;
-    buffer_clamp_cursor(b);
+    caret.line += 1;
+    if caret.has_sel do caret.sel_anchor_line += 1;
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
     return true;
 }
 
 /// Duplicate lines [start_line ..= end_line] immediately below.
-buffer_duplicate_lines :: (b: &TextBuffer, start_line, end_line: i32) {
+buffer_duplicate_lines :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32) {
     if b.lines.count == 0 do return;
     l0 := start_line;
     l1 := end_line;
@@ -842,22 +865,22 @@ buffer_duplicate_lines :: (b: &TextBuffer, start_line, end_line: i32) {
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     n := l1 - l0 + 1;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for k in 0 .. n {
         src := &b.lines[l0 + k];
         copy_ln := make([..] u8, src.count + 8);
         for i in 0 .. src.count do copy_ln << src.data[i];
         Array.insert(&b.lines, l1 + 1 + k, copy_ln);
     }
-    b.cursor_line += n;
-    if b.has_sel do b.sel_anchor_line += n;
-    buffer_clamp_cursor(b);
+    caret.line += n;
+    if caret.has_sel do caret.sel_anchor_line += n;
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Toggle `// ` line comment on lines [start_line ..= end_line].
-buffer_toggle_comment_lines :: (b: &TextBuffer, start_line, end_line: i32) {
+buffer_toggle_comment_lines :: (b: &TextBuffer, caret: &Caret, start_line, end_line: i32) {
     if b.lines.count == 0 do return;
     l0 := start_line;
     l1 := end_line;
@@ -884,7 +907,7 @@ buffer_toggle_comment_lines :: (b: &TextBuffer, start_line, end_line: i32) {
         all_commented = false;
     }
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for li in l0 .. (l1 + 1) {
         ln := &b.lines[li];
         if all_commented {
@@ -902,13 +925,13 @@ buffer_toggle_comment_lines :: (b: &TextBuffer, start_line, end_line: i32) {
             Array.insert(ln, pos + 2, ' ');
         }
     }
-    buffer_clamp_cursor(b);
+    buffer_clamp_cursor(b, caret);
     b.dirty    = true;
     b.version += 1;
 }
 
 /// Change ASCII case in [sl:sc, el:ec): mode 0 = toggle, 1 = lowercase, 2 = uppercase.
-buffer_change_case_range :: (b: &TextBuffer, sl, sc, el, ec: i32, mode: i32) {
+buffer_change_case_range :: (b: &TextBuffer, caret: &Caret, sl, sc, el, ec: i32, mode: i32) {
     if b.lines.count == 0 do return;
     l0 := sl; c0 := sc; l1 := el; c1 := ec;
     if l0 > l1 || (l0 == l1 && c0 > c1) {
@@ -918,7 +941,7 @@ buffer_change_case_range :: (b: &TextBuffer, sl, sc, el, ec: i32, mode: i32) {
     if l1 >= b.lines.count do l1 = b.lines.count - 1;
     if l0 == l1 && c0 == c1 do return;
 
-    buffer_push_undo(b);
+    buffer_push_undo(b, caret);
     for li in l0 .. (l1 + 1) {
         ln := &b.lines[li];
         s := c0 if li == l0 else 0;
@@ -942,10 +965,10 @@ buffer_change_case_range :: (b: &TextBuffer, sl, sc, el, ec: i32, mode: i32) {
 }
 
 /// Open a new line below cursor (preserving indent if auto_indent).
-buffer_open_line_below :: (b: &TextBuffer, auto_indent: bool = true) {
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
-    cur := &b.lines[b.cursor_line];
+buffer_open_line_below :: (b: &TextBuffer, caret: &Caret, auto_indent: bool = true) {
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
+    cur := &b.lines[caret.line];
     indent := 0;
     if auto_indent {
         while indent < cur.count && (cur.data[indent] == ' ' || cur.data[indent] == '\t') {
@@ -954,19 +977,19 @@ buffer_open_line_below :: (b: &TextBuffer, auto_indent: bool = true) {
     }
     new_ln := make([..] u8, indent + 8);
     for i in 0 .. indent do new_ln << cur.data[i];
-    Array.insert(&b.lines, b.cursor_line + 1, new_ln);
-    b.cursor_line += 1;
-    b.cursor_col   = indent;
-    b.has_sel      = false;
+    Array.insert(&b.lines, caret.line + 1, new_ln);
+    caret.line += 1;
+    caret.col   = indent;
+    caret.has_sel      = false;
     b.dirty        = true;
     b.version     += 1;
 }
 
 /// Open a new line above cursor (preserving indent if auto_indent).
-buffer_open_line_above :: (b: &TextBuffer, auto_indent: bool = true) {
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
-    cur := &b.lines[b.cursor_line];
+buffer_open_line_above :: (b: &TextBuffer, caret: &Caret, auto_indent: bool = true) {
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
+    cur := &b.lines[caret.line];
     indent := 0;
     if auto_indent {
         while indent < cur.count && (cur.data[indent] == ' ' || cur.data[indent] == '\t') {
@@ -975,25 +998,25 @@ buffer_open_line_above :: (b: &TextBuffer, auto_indent: bool = true) {
     }
     new_ln := make([..] u8, indent + 8);
     for i in 0 .. indent do new_ln << cur.data[i];
-    Array.insert(&b.lines, b.cursor_line, new_ln);
-    b.cursor_col = indent;
-    b.has_sel    = false;
+    Array.insert(&b.lines, caret.line, new_ln);
+    caret.col = indent;
+    caret.has_sel    = false;
     b.dirty      = true;
     b.version   += 1;
 }
 
 /// Paste linewise text (ending in `\n`) either below or above the current line.
-buffer_paste_linewise :: (b: &TextBuffer, text: str, above: bool) {
+buffer_paste_linewise :: (b: &TextBuffer, caret: &Caret, text: str, above: bool) {
     if text.count == 0 do return;
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
 
     // Trim single trailing newline if present
     eff_len := text.count;
     if eff_len > 0 && text[eff_len - 1] == '\n' do eff_len -= 1;
     if eff_len > 0 && text[eff_len - 1] == '\r' do eff_len -= 1;
 
-    insert_at := b.cursor_line if above else (b.cursor_line + 1);
+    insert_at := caret.line if above else (caret.line + 1);
     start := 0;
     inserted := 0;
     for i in 0 .. (eff_len + 1) {
@@ -1007,9 +1030,9 @@ buffer_paste_linewise :: (b: &TextBuffer, text: str, above: bool) {
             start = i + 1;
         }
     }
-    b.cursor_line = insert_at;
-    b.cursor_col  = buffer_line_first_non_ws(b, insert_at);
-    b.has_sel     = false;
+    caret.line = insert_at;
+    caret.col  = buffer_line_first_non_ws(b, insert_at);
+    caret.has_sel     = false;
     b.dirty       = true;
     b.version    += 1;
 }
@@ -1026,10 +1049,10 @@ word_class :: (ch: u8, big_word: bool) -> i32 {
 }
 
 /// Vim `w` / `W`: move to start of next word (crossing lines).
-buffer_move_word_forward :: (b: &TextBuffer, big_word: bool = false) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_move_word_forward :: (b: &TextBuffer, caret: &Caret, big_word: bool = false) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
 
     ln := &b.lines[li];
     if ci < ln.count {
@@ -1042,43 +1065,43 @@ buffer_move_word_forward :: (b: &TextBuffer, big_word: bool = false) {
         ln = &b.lines[li];
         while ci < ln.count && word_class(ln.data[ci], big_word) == 0 do ci += 1;
         if ci < ln.count {
-            b.cursor_line = li;
-            b.cursor_col  = ci;
+            caret.line = li;
+            caret.col  = ci;
             return;
         }
         if li + 1 >= b.lines.count {
-            b.cursor_line = li;
-            b.cursor_col  = ln.count;
+            caret.line = li;
+            caret.col  = ln.count;
             return;
         }
         li += 1;
         ci = 0;
         if b.lines[li].count == 0 {
-            b.cursor_line = li;
-            b.cursor_col  = 0;
+            caret.line = li;
+            caret.col  = 0;
             return;
         }
     }
 }
 
 /// Vim `b` / `B` and Normal `Ctrl+Left`: move to start of previous word (crossing lines).
-buffer_move_word_backward :: (b: &TextBuffer, big_word: bool = false) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_move_word_backward :: (b: &TextBuffer, caret: &Caret, big_word: bool = false) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
 
     // Step left 1 position first
     if ci > 0 {
         ci -= 1;
     } else {
         if li == 0 {
-            b.cursor_col = 0;
+            caret.col = 0;
             return;
         }
         li -= 1;
         if b.lines[li].count == 0 {
-            b.cursor_line = li;
-            b.cursor_col  = 0;
+            caret.line = li;
+            caret.col  = 0;
             return;
         }
         ci = b.lines[li].count - 1;
@@ -1091,19 +1114,19 @@ buffer_move_word_backward :: (b: &TextBuffer, big_word: bool = false) {
         if ci >= 0 {
             cls := word_class(ln.data[ci], big_word);
             while ci > 0 && word_class(ln.data[ci - 1], big_word) == cls do ci -= 1;
-            b.cursor_line = li;
-            b.cursor_col  = ci;
+            caret.line = li;
+            caret.col  = ci;
             return;
         }
         if li == 0 {
-            b.cursor_line = 0;
-            b.cursor_col  = 0;
+            caret.line = 0;
+            caret.col  = 0;
             return;
         }
         li -= 1;
         if b.lines[li].count == 0 {
-            b.cursor_line = li;
-            b.cursor_col  = 0;
+            caret.line = li;
+            caret.col  = 0;
             return;
         }
         ci = b.lines[li].count - 1;
@@ -1111,16 +1134,16 @@ buffer_move_word_backward :: (b: &TextBuffer, big_word: bool = false) {
 }
 
 /// Vim `e` / `E`: move to last character of current/next word (crossing lines).
-buffer_move_word_end :: (b: &TextBuffer, big_word: bool = false) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_move_word_end :: (b: &TextBuffer, caret: &Caret, big_word: bool = false) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
 
     if ci + 1 < b.lines[li].count {
         ci += 1;
     } else {
         if li + 1 >= b.lines.count {
-            b.cursor_col = (b.lines[li].count - 1) if b.lines[li].count > 0 else 0;
+            caret.col = (b.lines[li].count - 1) if b.lines[li].count > 0 else 0;
             return;
         }
         li += 1;
@@ -1133,13 +1156,13 @@ buffer_move_word_end :: (b: &TextBuffer, big_word: bool = false) {
         if ci < ln.count {
             cls := word_class(ln.data[ci], big_word);
             while ci + 1 < ln.count && word_class(ln.data[ci + 1], big_word) == cls do ci += 1;
-            b.cursor_line = li;
-            b.cursor_col  = ci;
+            caret.line = li;
+            caret.col  = ci;
             return;
         }
         if li + 1 >= b.lines.count {
-            b.cursor_line = li;
-            b.cursor_col  = (ln.count - 1) if ln.count > 0 else 0;
+            caret.line = li;
+            caret.col  = (ln.count - 1) if ln.count > 0 else 0;
             return;
         }
         li += 1;
@@ -1148,10 +1171,10 @@ buffer_move_word_end :: (b: &TextBuffer, big_word: bool = false) {
 }
 
 /// Vim `ge` / `gE`: move to end of previous word.
-buffer_move_word_prev_end :: (b: &TextBuffer, big_word: bool = false) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_move_word_prev_end :: (b: &TextBuffer, caret: &Caret, big_word: bool = false) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
 
     ln := &b.lines[li];
     if ci < ln.count && word_class(ln.data[ci], big_word) != 0 {
@@ -1164,8 +1187,8 @@ buffer_move_word_prev_end :: (b: &TextBuffer, big_word: bool = false) {
         li -= 1;
         ci = b.lines[li].count - 1;
     } else {
-        b.cursor_line = 0;
-        b.cursor_col  = 0;
+        caret.line = 0;
+        caret.col  = 0;
         return;
     }
 
@@ -1173,13 +1196,13 @@ buffer_move_word_prev_end :: (b: &TextBuffer, big_word: bool = false) {
         ln = &b.lines[li];
         while ci >= 0 && word_class(ln.data[ci], big_word) == 0 do ci -= 1;
         if ci >= 0 {
-            b.cursor_line = li;
-            b.cursor_col  = ci;
+            caret.line = li;
+            caret.col  = ci;
             return;
         }
         if li == 0 {
-            b.cursor_line = 0;
-            b.cursor_col  = 0;
+            caret.line = 0;
+            caret.col  = 0;
             return;
         }
         li -= 1;
@@ -1188,15 +1211,15 @@ buffer_move_word_prev_end :: (b: &TextBuffer, big_word: bool = false) {
 }
 
 /// CUA / VS Code `Ctrl+Right`: move to end of current/next word token.
-buffer_move_word_right_cua :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_move_word_right_cua :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
     ln := &b.lines[li];
     if ci >= ln.count {
         if li + 1 < b.lines.count {
-            b.cursor_line = li + 1;
-            b.cursor_col  = 0;
+            caret.line = li + 1;
+            caret.col  = 0;
         }
         return;
     }
@@ -1205,43 +1228,43 @@ buffer_move_word_right_cua :: (b: &TextBuffer) {
         cls := char_class(ln.data[ci]);
         while ci < ln.count && char_class(ln.data[ci]) == cls do ci += 1;
     }
-    b.cursor_col = ci;
+    caret.col = ci;
 }
 
 /// CUA `Ctrl+Backspace`: delete from previous word start to cursor.
-buffer_delete_word_backward :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    el := b.cursor_line;
-    ec := b.cursor_col;
+buffer_delete_word_backward :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    el := caret.line;
+    ec := caret.col;
     if el == 0 && ec == 0 do return;
-    buffer_move_word_backward(b, false);
-    buffer_delete_range(b, b.cursor_line, b.cursor_col, el, ec, true);
+    buffer_move_word_backward(b, caret, false);
+    buffer_delete_range(b, caret, caret.line, caret.col, el, ec, true);
 }
 
 /// CUA `Ctrl+Delete`: delete from cursor to end of next word.
-buffer_delete_word_forward :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    sl := b.cursor_line;
-    sc := b.cursor_col;
-    buffer_move_word_right_cua(b);
-    el := b.cursor_line;
-    ec := b.cursor_col;
-    buffer_delete_range(b, sl, sc, el, ec, true);
+buffer_delete_word_forward :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    sl := caret.line;
+    sc := caret.col;
+    buffer_move_word_right_cua(b, caret);
+    el := caret.line;
+    ec := caret.col;
+    buffer_delete_range(b, caret, sl, sc, el, ec, true);
 }
 
 /// Find character `target` on current line (`f`/`F`/`t`/`T`).
-buffer_find_char_on_line :: (b: &TextBuffer, target: u8, forward: bool, till: bool) -> (col: i32, found: bool) {
-    buffer_clamp_cursor(b);
-    ln := &b.lines[b.cursor_line];
+buffer_find_char_on_line :: (b: &TextBuffer, caret: &Caret, target: u8, forward: bool, till: bool) -> (col: i32, found: bool) {
+    buffer_clamp_cursor(b, caret);
+    ln := &b.lines[caret.line];
     if forward {
-        start := b.cursor_col + (2 if till else 1);
+        start := caret.col + (2 if till else 1);
         for i in start .. ln.count {
             if ln.data[i] == target {
                 return (i - 1) if till else i, true;
             }
         }
     } else {
-        start := b.cursor_col - (2 if till else 1);
+        start := caret.col - (2 if till else 1);
         i := start;
         while i >= 0 {
             if ln.data[i] == target {
@@ -1250,17 +1273,17 @@ buffer_find_char_on_line :: (b: &TextBuffer, target: u8, forward: bool, till: bo
             i -= 1;
         }
     }
-    return b.cursor_col, false;
+    return caret.col, false;
 }
 
 /// Paragraph jump (`{` / `}`): jump to previous / next blank line.
-buffer_move_paragraph :: (b: &TextBuffer, forward: bool) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
+buffer_move_paragraph :: (b: &TextBuffer, caret: &Caret, forward: bool) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
     if forward {
         if li + 1 >= b.lines.count {
-            b.cursor_line = b.lines.count - 1;
-            b.cursor_col  = 0;
+            caret.line = b.lines.count - 1;
+            caret.col  = 0;
             return;
         }
         li += 1;
@@ -1269,23 +1292,23 @@ buffer_move_paragraph :: (b: &TextBuffer, forward: bool) {
         if li >= b.lines.count do li = b.lines.count - 1;
     } else {
         if li <= 0 {
-            b.cursor_line = 0;
-            b.cursor_col  = 0;
+            caret.line = 0;
+            caret.col  = 0;
             return;
         }
         li -= 1;
         while li > 0 && buffer_line_first_non_ws(b, li) >= b.lines[li].count do li -= 1;
         while li > 0 && buffer_line_first_non_ws(b, li) < b.lines[li].count do li -= 1;
     }
-    b.cursor_line = li;
-    b.cursor_col  = 0;
+    caret.line = li;
+    caret.col  = 0;
 }
 
 /// Find matching bracket `()`, `[]`, `{}` from cursor (or next bracket on current line).
-buffer_find_matching_bracket :: (b: &TextBuffer) -> (line: i32, col: i32, found: bool) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_find_matching_bracket :: (b: &TextBuffer, caret: &Caret) -> (line: i32, col: i32, found: bool) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
     ln := &b.lines[li];
     if ln.count == 0 do return li, ci, false;
     if ci >= ln.count do ci = ln.count - 1;
@@ -1347,12 +1370,12 @@ buffer_find_matching_bracket :: (b: &TextBuffer) -> (line: i32, col: i32, found:
 }
 
 /// Word text object (`iw` / `aw` / `iW` / `aW`). Returns half-open range [sl:sc, el:ec).
-buffer_find_word_object :: (b: &TextBuffer, around: bool, big_word: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
+buffer_find_word_object :: (b: &TextBuffer, caret: &Caret, around: bool, big_word: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
     ln := &b.lines[li];
     if ln.count == 0 do return 0, 0, 0, 0, false;
-    ci := b.cursor_col;
+    ci := caret.col;
     if ci >= ln.count do ci = ln.count - 1;
 
     cls := word_class(ln.data[ci], big_word);
@@ -1375,10 +1398,10 @@ buffer_find_word_object :: (b: &TextBuffer, around: bool, big_word: bool) -> (sl
 
 /// Delimited text object (`i(`/`a(`, `i{`/`a{`, `i[`/`a[`, `i"`/`a"`, `i'`/`a'`, ``i` ``/``a` ``).
 /// Returns half-open range [sl:sc, el:ec).
-buffer_find_delimited_object :: (b: &TextBuffer, open_ch: u8, close_ch: u8, around: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
-    buffer_clamp_cursor(b);
-    li := b.cursor_line;
-    ci := b.cursor_col;
+buffer_find_delimited_object :: (b: &TextBuffer, caret: &Caret, open_ch: u8, close_ch: u8, around: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
+    buffer_clamp_cursor(b, caret);
+    li := caret.line;
+    ci := caret.col;
     ln := &b.lines[li];
     if ln.count > 0 && ci >= ln.count do ci = ln.count - 1;
 

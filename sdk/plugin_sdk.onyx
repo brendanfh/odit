@@ -831,6 +831,138 @@ button :: (id: u32, x, y, w, h: f32, label: str, style: abi.ButtonFlags = .{}) -
     return cast(abi.WidgetState) res;
 }
 
+// Height of `tab_bar`. Content starts below this.
+TAB_BAR_H :: 32.0f
+
+TabItem :: struct {
+    label:    str;
+    dirty:    bool;
+    muted:    bool;
+    closable: bool;
+}
+
+TabBarHit :: struct {
+    select: i32;
+    close:  i32;
+    add:    bool;
+}
+
+#local
+tab_hit :: (mx, my, x, y, w, h: f32) -> bool {
+    return mx >= x && my >= y && mx < x + w && my < y + h;
+}
+
+#local
+tab_cross :: (cx, cy: f32, color: u32) {
+    arm: f32 = 3.5f;
+    draw_line(cx - arm, cy - arm, cx + arm, cy + arm, 1.25f, color);
+    draw_line(cx - arm, cy + arm, cx + arm, cy - arm, 1.25f, color);
+}
+
+/// Flat tab strip. Tabs sit on the left and connect to the content; "+" stays on the right.
+/// `click` should be true only when this pane is hovered and the left button was pressed.
+tab_bar :: (width: f32, tabs: [] TabItem, active: i32, mx, my: f32, click: bool, focused: bool) -> TabBarHit {
+    hit: TabBarHit;
+    hit.select = -1;
+    hit.close = -1;
+
+    bar := theme_color(.BgPanel);
+    base := theme_color(.BgBase);
+    hover_bg := theme_color(.BgHover);
+    border := theme_color(.Border);
+    text := theme_color(.TextPrimary);
+    muted := theme_color(.TextSecondary);
+    faint := theme_color(.TextDisabled);
+    accent := theme_color(.Accent);
+    warn := theme_color(.Warning);
+
+    draw_rect(0.0f, 0.0f, width, TAB_BAR_H, bar);
+    draw_line(0.0f, TAB_BAR_H - 1.0f, width, TAB_BAR_H - 1.0f, 1.0f, border);
+
+    add_w: f32 = 32.0f;
+    avail := width - add_w;
+    if avail < 8.0f do avail = 8.0f;
+
+    n := tabs.count;
+    tab_w: f32 = 168.0f;
+    if n > 0 {
+        tab_w = avail / cast(f32) n;
+        if tab_w > 168.0f do tab_w = 168.0f;
+        if tab_w < 48.0f do tab_w = 48.0f;
+    }
+
+    x: f32 = 0.0f;
+    i := 0;
+    while i < n && x < avail - 4.0f {
+        w := tab_w;
+        if x + w > avail do w = avail - x;
+        if w < 16.0f do break;
+
+        on_tab := tab_hit(mx, my, x, 0.0f, w, TAB_BAR_H);
+        is_active := i == active;
+        slot: f32 = 18.0f;
+        close_x := x + w - slot;
+        on_close := tabs[i].closable && tab_hit(mx, my, close_x, 0.0f, slot, TAB_BAR_H);
+
+        if is_active {
+            draw_rect(x, 0.0f, w, TAB_BAR_H, base);
+            mark := accent if focused else faint;
+            draw_rect(x, 0.0f, w, 2.0f, mark);
+        } elseif on_tab {
+            draw_rect(x, 0.0f, w, TAB_BAR_H - 1.0f, hover_bg);
+        }
+
+        show_close := tabs[i].closable && (is_active || on_tab);
+        label_right := w - 10.0f;
+        if show_close || tabs[i].dirty do label_right = w - slot - 2.0f;
+        label_w := label_right - 12.0f;
+        if label_w < 8.0f do label_w = 8.0f;
+
+        col := text;
+        if !is_active do col = muted;
+        if tabs[i].muted do col = faint;
+        if label_w >= 8.0f && tabs[i].label.count > 0 {
+            push_clip(x + 12.0f, 8.0f, label_w, 16.0f);
+            draw_text(x + 12.0f, 9.0f, tabs[i].label, 13.0f, col);
+            pop_clip();
+        }
+
+        if show_close {
+            cross := text if on_close else faint;
+            if on_close do cross = theme_color(.Error);
+            tab_cross(close_x + slot * 0.5f, TAB_BAR_H * 0.5f, cross);
+        } elseif tabs[i].dirty {
+            draw_circle(close_x + slot * 0.5f, TAB_BAR_H * 0.5f, 3.0f, warn);
+        }
+
+        if click && on_tab {
+            if on_close do hit.close = i;
+            else do hit.select = i;
+        }
+
+        if !is_active && i + 1 < n && (i + 1) != active {
+            sep_x := x + w - 0.5f;
+            draw_line(sep_x, 8.0f, sep_x, TAB_BAR_H - 8.0f, 1.0f, border);
+        }
+
+        x += w;
+        i += 1;
+    }
+
+    bx := width - add_w;
+    if bx < 0.0f do bx = 0.0f;
+    on_add := tab_hit(mx, my, bx, 0.0f, add_w, TAB_BAR_H);
+    if on_add do draw_rect(bx + 4.0f, 5.0f, add_w - 8.0f, TAB_BAR_H - 10.0f, hover_bg, 4.0f);
+    plus := text if on_add else muted;
+    cx := bx + add_w * 0.5f;
+    cy := TAB_BAR_H * 0.5f;
+    draw_line(cx - 5.0f, cy, cx + 5.0f, cy, 1.5f, plus);
+    draw_line(cx, cy - 5.0f, cx, cy + 5.0f, 1.5f, plus);
+    if click && on_add do hit.add = true;
+
+    return hit;
+}
+
 input_text :: (id: u32, x, y, w, h: f32, buf: [] u8, len: &u32, placeholder: str = "") -> abi.WidgetState {
     res := abi.ui_input(
         id, x, y, w, h,
@@ -933,6 +1065,76 @@ editor_replace_range :: (start_line, start_col, end_line, end_col: i32, text: st
 
 editor_save :: () -> bool {
     return abi.editor_save() >= 0;
+}
+
+editor_doc_open :: (path: str) -> u32 {
+    return abi.editor_doc_open(cast(u32) path.data, cast(u32) path.count);
+}
+
+editor_doc_close :: (doc: u32, force: bool) -> i32 {
+    return abi.editor_doc_close(doc, 1 if force else 0);
+}
+
+editor_doc_path :: (doc: u32, allocator := context.temp_allocator) -> str {
+    needed := abi.editor_doc_path(doc, 0, 0);
+    if needed <= 0 do return "";
+    buf := make([] u8, needed, allocator);
+    got := abi.editor_doc_path(doc, cast(u32) buf.data, cast(u32) buf.count);
+    if got <= 0 do return "";
+    return buf[0 .. got];
+}
+
+editor_doc_dirty :: (doc: u32) -> bool {
+    return abi.editor_doc_dirty(doc) != 0;
+}
+
+/// Writes doc ids into `out` and returns how many docs are open.
+editor_list_docs :: (out: [] u32) -> i32 {
+    n := abi.editor_list_docs(0, 0);
+    if out.data == null || out.count == 0 do return n / 4;
+    abi.editor_list_docs(cast(u32) out.data, cast(u32) out.count * 4);
+    return n / 4;
+}
+
+editor_view_create :: (doc: u32, primary: bool) -> u32 {
+    flags: u32 = 0;
+    if primary do flags = abi.VIEW_FLAG_PRIMARY;
+    return abi.editor_view_create(doc, flags);
+}
+
+editor_view_destroy :: (view: u32) {
+    abi.editor_view_destroy(view);
+}
+
+editor_view_bind :: (view: u32, doc: u32) -> bool {
+    return abi.editor_view_bind(view, doc) >= 0;
+}
+
+editor_view_doc :: (view: u32) -> u32 {
+    return abi.editor_view_doc(view);
+}
+
+editor_view_draw :: (view: u32, x, y, w, h: f32) {
+    abi.editor_view_draw(view, x, y, w, h);
+}
+
+/// `view` 0 releases this pane's editor key capture.
+editor_set_key_mode :: (view: u32) {
+    abi.editor_set_key_mode(view);
+}
+
+editor_view_cursor :: (view: u32) -> abi.EditorCursor {
+    c: abi.EditorCursor;
+    abi.editor_view_get_cursor(view, cast(u32) &c);
+    return c;
+}
+
+editor_view_set_cursor :: (view: u32, line, col: i32) {
+    abi.editor_view_set_cursor(view, line, col);
+}
+
+editor_register_opener :: () {
+    abi.editor_register_opener();
 }
 
 workspace_file_exists :: (rel_path: str) -> bool {

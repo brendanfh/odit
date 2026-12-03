@@ -1,0 +1,270 @@
+package odit.editor
+
+// Documents own the text. Views own the caret. Plugins choose which view to show.
+
+use core { os, Array, tprintf }
+use odit.abi
+
+DOC_CAP  :: 48
+VIEW_CAP :: 48
+
+DocSlot :: struct {
+    alive:      bool;
+    id:         u32;
+    view_count: i32;
+    buf:        TextBuffer;
+}
+
+g_docs:   [DOC_CAP] DocSlot;
+g_views:  [VIEW_CAP] EditorView;
+g_active: &EditorView;
+g_opener: u32; // wasm plugin handle registered as the tab opener
+g_key_view: u32;
+g_untitled: i32;
+g_nav:    NavHistory; // one jump stack for the whole host
+
+store_boot :: () -> &EditorView {
+    nav_init(&g_nav);
+    doc := doc_create();
+    vid := view_create(doc, abi.VIEW_FLAG_PRIMARY, 0);
+    g_active = view_by_id(vid);
+    return g_active;
+}
+
+doc_slot :: (id: u32) -> &DocSlot {
+    if id == 0 || id > cast(u32) DOC_CAP do return null;
+    d := &g_docs[cast(i32) id - 1];
+    if !d.alive do return null;
+    return d;
+}
+
+doc_find :: (path: str) -> u32 {
+    if path.count == 0 do return 0;
+    for i in 0 .. DOC_CAP {
+        d := &g_docs[i];
+        if d.alive && str.equal(d.buf.path, path) do return d.id;
+    }
+    return 0;
+}
+
+doc_create :: () -> u32 {
+    for i in 0 .. DOC_CAP {
+        d := &g_docs[i];
+        if d.alive do continue;
+        *d = DocSlot.{};
+        d.alive = true;
+        d.id = cast(u32) i + 1;
+        buffer_init(&d.buf);
+        return d.id;
+    }
+    return 0;
+}
+
+doc_open :: (path: str) -> u32 {
+    if path.count == 0 {
+        id := doc_create();
+        d := doc_slot(id);
+        if d == null do return 0;
+        g_untitled += 1;
+        d.buf.path = str.copy(tprintf("untitled:{}", g_untitled));
+        return id;
+    }
+    found := doc_find(path);
+    if found != 0 do return found;
+    id := doc_create();
+    d := doc_slot(id);
+    if d == null do return 0;
+    scratch: Caret;
+    caret_init(&scratch);
+    if !buffer_load_file(&d.buf, &scratch, path) {
+        doc_free_slot(d);
+        return 0;
+    }
+    return id;
+}
+
+doc_free_slot :: (d: &DocSlot) {
+    if !d.alive do return;
+    buffer_free(&d.buf);
+    *d = DocSlot.{};
+}
+
+doc_close :: (id: u32, force: bool) -> i32 {
+    d := doc_slot(id);
+    if d == null do return cast(i32) abi.AbiError.NotFound;
+    if d.view_count > 0 do return cast(i32) abi.AbiError.Busy;
+    if d.buf.dirty && !force do return cast(i32) abi.AbiError.Busy;
+    doc_free_slot(d);
+    return 0;
+}
+
+doc_list :: (out: &[] u32) -> i32 {
+    n := 0;
+    for i in 0 .. DOC_CAP {
+        if !g_docs[i].alive do continue;
+        if out != null && n < out.count do (*out)[n] = g_docs[i].id;
+        n += 1;
+    }
+    return n;
+}
+
+doc_path :: (id: u32) -> str {
+    d := doc_slot(id);
+    if d == null do return "";
+    return d.buf.path;
+}
+
+doc_is_dirty :: (id: u32) -> bool {
+    d := doc_slot(id);
+    if d == null do return false;
+    return d.buf.dirty;
+}
+
+clear_gutter_kind :: (kind: u32) {
+    for i in 0 .. DOC_CAP {
+        if g_docs[i].alive do buffer_clear_gutter_markers(&g_docs[i].buf, kind);
+    }
+}
+
+doc_buffer_for_path :: (path: str) -> &TextBuffer {
+    if path.count == 0 {
+        if g_active == null do return null;
+        return g_active.buf;
+    }
+    id := doc_find(path);
+    d := doc_slot(id);
+    if d == null do return null;
+    return &d.buf;
+}
+
+view_by_id :: (id: u32) -> &EditorView {
+    if id == 0 || id > cast(u32) VIEW_CAP do return null;
+    v := &g_views[cast(i32) id - 1];
+    if !v.alive do return null;
+    return v;
+}
+
+view_create :: (doc_id: u32, flags: u32, owner: u32) -> u32 {
+    d := doc_slot(doc_id);
+    if d == null do return 0;
+    for i in 0 .. VIEW_CAP {
+        v := &g_views[i];
+        if v.alive do continue;
+        *v = EditorView.{};
+        v.alive = true;
+        v.id = cast(u32) i + 1;
+        v.doc_id = doc_id;
+        v.owner = owner;
+        v.primary = (flags & abi.VIEW_FLAG_PRIMARY) != 0;
+        v.buf = &d.buf;
+        d.view_count += 1;
+        view_prepare(v);
+        if v.primary do g_active = v;
+        return v.id;
+    }
+    return 0;
+}
+
+view_destroy :: (id: u32) {
+    v := view_by_id(id);
+    if v == null do return;
+    d := doc_slot(v.doc_id);
+    if d != null && d.view_count > 0 do d.view_count -= 1;
+    if v.line_layouts.data != null {
+        for &lay in v.line_layouts {
+            if lay.built do delete(&lay.prefix_x);
+        }
+        delete(&v.line_layouts);
+    }
+    if v.motion.register_text.count > 0 do str.free(v.motion.register_text);
+    if g_key_view == id do g_key_view = 0;
+    was_active := g_active == v;
+    *v = EditorView.{};
+    if was_active {
+        g_active = null;
+        for i in 0 .. VIEW_CAP {
+            if g_views[i].alive && g_views[i].primary {
+                g_active = &g_views[i];
+                break;
+            }
+        }
+    }
+}
+
+views_destroy_owner :: (owner: u32) {
+    if owner == 0 do return;
+    for i in 0 .. VIEW_CAP {
+        if g_views[i].alive && g_views[i].owner == owner {
+            view_destroy(g_views[i].id);
+        }
+    }
+}
+
+view_bind :: (view_id: u32, doc_id: u32) -> bool {
+    v := view_by_id(view_id);
+    d := doc_slot(doc_id);
+    if v == null || d == null do return false;
+    if v.doc_id == doc_id do return true;
+    old := doc_slot(v.doc_id);
+    if old != null && old.view_count > 0 do old.view_count -= 1;
+    v.doc_id = doc_id;
+    v.buf = &d.buf;
+    d.view_count += 1;
+    caret_init(&v.caret);
+    v.scroll_x = 0.0;
+    v.scroll_y = 0.0;
+    for &lay in v.line_layouts do lay.built = false;
+    if v.primary do g_active = v;
+    return true;
+}
+
+view_doc :: (view_id: u32) -> u32 {
+    v := view_by_id(view_id);
+    if v == null do return 0;
+    return v.doc_id;
+}
+
+// After an edit on `acting`, other views of the same document stay inside the text.
+note_document_edit :: (acting: &EditorView) {
+    if acting == null || acting.buf == null do return;
+    for i in 0 .. VIEW_CAP {
+        v := &g_views[i];
+        if !v.alive || v.doc_id != acting.doc_id || v == acting do continue;
+        buffer_clamp_cursor(v.buf, &v.caret);
+        if v.caret.has_sel {
+            buffer_clamp_cursor(v.buf, &v.caret);
+        }
+    }
+}
+
+set_key_view :: (view_id: u32) {
+    if view_id == 0 {
+        g_key_view = 0;
+        return;
+    }
+    v := view_by_id(view_id);
+    if v == null do return;
+    g_key_view = view_id;
+    if v.primary do g_active = v;
+}
+
+register_opener :: (plugin_handle: u32) {
+    g_opener = plugin_handle;
+}
+
+clear_opener :: (plugin_handle: u32) {
+    if g_opener == plugin_handle do g_opener = 0;
+}
+
+// Bind `ed` to `path`, loading or reusing the document. Returns false if the file is missing.
+open_path_in_view :: (ed: &EditorView, path: str, line, col: i32) -> bool {
+    if ed == null do return false;
+    id := doc_open(path);
+    if id == 0 do return false;
+    if !view_bind(ed.id, id) do return false;
+    if line > 0 {
+        buffer_set_cursor_1based(ed.buf, &ed.caret, line, col if col > 0 else 1);
+    }
+    buffer_clear_selection(ed.buf, &ed.caret);
+    return true;
+}

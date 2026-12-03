@@ -117,7 +117,7 @@ All coordinates are window-local `(0, 0) .. (ctx.width, ctx.height)` and clipped
 
 ### F. Embedded terminal (`100..107`)
 
-The host owns the PTY. The VT is the committed `src/terminal/ghostty-vt.o` object. A plugin calls `host_set_key_mode(1, handle)` while its pane is focused so keys are encoded for that session instead of the editor. `term_draw` paints the grid in pane-local pixels.
+The host owns the PTY. The VT is the committed `src/terminal/ghostty-vt.o` object. A plugin calls `host_set_key_mode(1, handle)` while its pane is focused so keys are encoded for that session instead of an editor view. `term_draw` paints the grid in pane-local pixels.
 
 | Opcode | Function | Status |
 | :---: | :--- | :---: |
@@ -129,6 +129,27 @@ The host owns the PTY. The VT is the committed `src/terminal/ghostty-vt.o` objec
 | `105` | `term_paste(handle, text...)` | Live |
 | `106` | `term_draw(handle, x, y, w, h)` | Live |
 | `107` | `term_title(handle, out...) -> i32` | Live |
+
+### G. Editor documents and views (`110..123`)
+
+The host owns one text buffer per path (undo, dirty, markers) and any number of views (caret, scroll, selection). A plugin creates a view, calls `editor_set_key_mode(view)` while its pane is focused, and paints with `editor_view_draw` in pane-local pixels. Legacy `editor_*` calls (54–70) follow the active primary view. `VIEW_FLAG_PRIMARY` marks views that are allowed to become that target. `editor_register_opener` makes the calling plugin the place `editor_open_file` reveals a document. The host then calls the optional export `odit_on_editor_reveal(doc: u32, line: i32, col: i32)`. That export shows the document and must not call `editor_open_file` again. `workspace_read_file` returns the live buffer of any open document.
+
+| Opcode | Function | Status |
+| :---: | :--- | :---: |
+| `110` | `editor_doc_open(path...) -> doc_id` | Live |
+| `111` | `editor_doc_close(doc, force) -> i32` | Live |
+| `112` | `editor_list_docs(out, cap) -> byte count of u32 ids` | Live |
+| `113` | `editor_doc_path(doc, out, cap) -> i32` | Live |
+| `114` | `editor_doc_dirty(doc) -> u32` | Live |
+| `115` | `editor_view_create(doc, flags) -> view_id` | Live |
+| `116` | `editor_view_destroy(view)` | Live |
+| `117` | `editor_view_bind(view, doc) -> i32` | Live |
+| `118` | `editor_view_doc(view) -> doc_id` | Live |
+| `119` | `editor_view_draw(view, x, y, w, h)` | Live |
+| `120` | `editor_set_key_mode(view)` | Live |
+| `121` | `editor_view_get_cursor(view, out) -> i32` | Live |
+| `122` | `editor_view_set_cursor(view, line, col)` | Live |
+| `123` | `editor_register_opener()` | Live |
 
 ---
 

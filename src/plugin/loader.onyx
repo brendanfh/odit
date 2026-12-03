@@ -24,6 +24,7 @@ use odit.abi
     wasm_plugin_shutdown    :: (handle: u32, window_id: u32) -> void ---
     wasm_plugin_event       :: (handle: u32, window_id: u32, event_type: u32, payload_ptr: u32, payload_len: u32) -> void ---
     wasm_plugin_render      :: (handle: u32, window_id: u32, ctx_guest_ptr: u32) -> void ---
+    wasm_plugin_editor_reveal :: (handle: u32, doc: u32, line: i32, col: i32) -> i32 ---
 
     wasm_plugin_mem_read    :: (handle: u32, guest_ptr: u32, host_dst: rawptr, len: u32) -> i32 ---
     wasm_plugin_mem_write   :: (handle: u32, guest_ptr: u32, host_src: rawptr, len: u32) -> i32 ---

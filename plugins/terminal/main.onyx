@@ -120,21 +120,9 @@ render :: (self: &TerminalPlugin, window_id: u32, ctx: &abi.FrameContext) {
     if focused && handle != 0 do sdk.set_key_mode(true, handle);
     else do sdk.set_key_mode(false, 0);
 
-    pad: f32 = 6.0f;
-    bar_h: f32 = 28.0f;
-    x := pad;
-    btn_w: f32 = 28.0f;
-
-    if sdk.is_clicked(sdk.button(1, pad, 4.0f, btn_w, 22.0f, "+", .{})) {
-        open_tab(self);
-    }
-    x = pad + btn_w + 6.0f;
-
+    items: [MAX_TABS] sdk.TabItem;
     i := 0;
-    while i < self.count && x < ctx.width - 36.0f {
-        tab_w: f32 = 120.0f;
-        if x + tab_w > ctx.width - 8.0f do tab_w = ctx.width - 8.0f - x;
-        if tab_w < 40.0f do break;
+    while i < self.count {
         label := tprintf("shell {}", i + 1);
         st, code := sdk.term_poll(self.tabs[i].handle);
         if st == 2 || st == 4 {
@@ -142,21 +130,22 @@ render :: (self: &TerminalPlugin, window_id: u32, ctx: &abi.FrameContext) {
             self.tabs[i].exit_code = code;
             label = tprintf("exit {}", code);
         }
-        style: abi.ButtonFlags = .{};
-        if i == self.active do style = .Active;
-        if sdk.is_clicked(sdk.button(cast(u32) (10 + i), x, 4.0f, tab_w - 22.0f, 22.0f, label, style)) {
-            self.active = i;
-        }
-        if sdk.is_clicked(sdk.button(cast(u32) (40 + i), x + tab_w - 20.0f, 4.0f, 18.0f, 22.0f, "x", .{})) {
-            close_tab(self, i);
-            break;
-        }
-        x += tab_w + 4.0f;
+        items[i] = .{
+            label    = label,
+            muted    = self.tabs[i].exited,
+            closable = true,
+        };
         i += 1;
     }
+    click := (ctx.flags & abi.FRAME_FLAG_HOVERED) != 0 &&
+        (ctx.mouse_pressed & cast(u32) abi.MouseButton.Left) != 0;
+    bar := sdk.tab_bar(ctx.width, items[0 .. self.count], self.active, ctx.mouse_x, ctx.mouse_y, click, focused);
+    if bar.add do open_tab(self);
+    elseif bar.close >= 0 do close_tab(self, bar.close);
+    elseif bar.select >= 0 do self.active = bar.select;
 
-    grid_y := bar_h;
-    grid_h := ctx.height - bar_h;
+    grid_y := sdk.TAB_BAR_H;
+    grid_h := ctx.height - grid_y;
     if grid_h < 1.0 do grid_h = 1.0;
     if self.count > 0 && self.active >= 0 && self.active < self.count {
         h := self.tabs[self.active].handle;

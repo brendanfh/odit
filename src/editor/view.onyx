@@ -33,7 +33,13 @@ LineLayout :: struct {
 }
 
 EditorView :: struct {
-    buf:             TextBuffer;
+    id:              u32;
+    doc_id:          u32;
+    owner:           u32; // wasm plugin handle that created the view; 0 = host
+    primary:         bool;
+    alive:           bool;
+    buf:             &TextBuffer;
+    caret:           Caret;
     motion:          MotionState;
     scroll_y:        f32;
     scroll_x:        f32;
@@ -51,7 +57,11 @@ EditorView :: struct {
     last_line:       i32;
     last_col:        i32;
     line_layouts:    [..] LineLayout;
-    nav:             NavHistory;
+    // Pane-local rect from the last editor_view_draw. Input adds the pane's current origin.
+    view_x:          f32;
+    view_y:          f32;
+    view_w:          f32;
+    view_h:          f32;
 }
 
 EditorUpdateEvents :: struct {
@@ -67,7 +77,7 @@ EditorUpdateEvents :: struct {
 
 editor_sync_settings :: (ed: &EditorView) {
     style := motion_style_from_str(settings.g_settings.motion_mode);
-    motion_set_style(&ed.motion, style, &ed.buf);
+    motion_set_style(&ed.motion, style, ed.buf, &ed.caret);
     ed.font_size     = settings.g_settings.editor_font_size;
     ed.line_height   = ed.font_size * settings.g_settings.line_height_factor;
     ed.char_width    = theme.measure_text("M", ed.font_size);
@@ -79,8 +89,9 @@ editor_sync_settings :: (ed: &EditorView) {
     }
 }
 
-editor_init :: (ed: &EditorView) {
-    buffer_init(&ed.buf);
+// `ed.buf` already points at a live document. This prepares caret, motion, and caches.
+view_prepare :: (ed: &EditorView) {
+    caret_init(&ed.caret);
     motion_init(&ed.motion, motion_style_from_str(settings.g_settings.motion_mode));
     ed.scroll_y        = 0.0;
     ed.scroll_x        = 0.0;
@@ -93,7 +104,6 @@ editor_init :: (ed: &EditorView) {
     ed.last_line       = 0;
     ed.last_col        = 0;
     ed.line_layouts    = make([..] LineLayout);
-    nav_init(&ed.nav);
     editor_sync_settings(ed);
 }
 
@@ -185,7 +195,7 @@ editor_line_top_y :: (ed: &EditorView, target_li: i32) -> f32 {
 }
 
 editor_ensure_cursor_visible :: (ed: &EditorView, view_h: f32) {
-    cy := editor_line_top_y(ed, ed.buf.cursor_line);
+    cy := editor_line_top_y(ed, ed.caret.line);
     margin := ed.line_height * 2.0;
     if cy < ed.scroll_y + margin {
         ed.scroll_y = cy - margin;
@@ -199,12 +209,12 @@ editor_ensure_cursor_visible :: (ed: &EditorView, view_h: f32) {
 editor_ensure_cursor_visible_x :: (ed: &EditorView, view_w: f32) {
     code_w := view_w - ed.gutter_width - 16.0f;
     if code_w < 40.0f do code_w = 40.0f;
-    if ed.buf.cursor_line < 0 || ed.buf.cursor_line >= ed.buf.lines.count do return;
+    if ed.caret.line < 0 || ed.caret.line >= ed.buf.lines.count do return;
 
-    ln := &ed.buf.lines[ed.buf.cursor_line];
-    col := ed.buf.cursor_col if ed.buf.cursor_col <= ln.count else ln.count;
+    ln := &ed.buf.lines[ed.caret.line];
+    col := ed.caret.col if ed.caret.col <= ln.count else ln.count;
     if col < 0 do col = 0;
-    cx := editor_prefix_px(ed, ed.buf.cursor_line, col);
+    cx := editor_prefix_px(ed, ed.caret.line, col);
 
     pad_x := ed.char_width * 2.5f;
     if pad_x > code_w * 0.35f do pad_x = code_w * 0.35f;
@@ -312,8 +322,8 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
     // Mouse click: toggle breakpoint if clicking in gutter, else place cursor / double-click word / triple-click line.
     // A click that moves 10 or more lines is a jump (Go Back can return here).
     track_pointer_nav := false;
-    pointer_from_line := ed.buf.cursor_line;
-    pointer_from_col  := ed.buf.cursor_col;
+    pointer_from_line := ed.caret.line;
+    pointer_from_col  := ed.caret.col;
     if hovered && raylib.IsMouseButtonPressed(.LEFT) {
         if lsp_c != null {
             lsp_c.hover_visible = false;
@@ -336,41 +346,41 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
             shift_click := raylib.IsKeyDown(.LEFT_SHIFT) || raylib.IsKeyDown(.RIGHT_SHIFT);
             if !(ed.click_count == 1 && shift_click) do track_pointer_nav = true;
             if ed.click_count == 2 {
-                ed.buf.cursor_line = clicked_line;
-                ed.buf.cursor_col  = clicked_col;
-                sl, sc, el, ec, ok := buffer_find_word_object(&ed.buf, false, false);
+                ed.caret.line = clicked_line;
+                ed.caret.col  = clicked_col;
+                sl, sc, el, ec, ok := buffer_find_word_object(ed.buf, &ed.caret, false, false);
                 if ok {
-                    ed.buf.has_sel         = true;
-                    ed.buf.sel_anchor_line = sl;
-                    ed.buf.sel_anchor_col  = sc;
-                    ed.buf.cursor_line     = el;
-                    ed.buf.cursor_col      = ec;
+                    ed.caret.has_sel         = true;
+                    ed.caret.sel_anchor_line = sl;
+                    ed.caret.sel_anchor_col  = sc;
+                    ed.caret.line     = el;
+                    ed.caret.col      = ec;
                 }
                 ed.mouse_selecting = false;
             } elseif ed.click_count >= 3 {
-                ed.buf.has_sel         = true;
-                ed.buf.sel_anchor_line = clicked_line;
-                ed.buf.sel_anchor_col  = 0;
-                ed.buf.cursor_line     = clicked_line;
-                ed.buf.cursor_col      = buffer_line_len(&ed.buf, clicked_line);
+                ed.caret.has_sel         = true;
+                ed.caret.sel_anchor_line = clicked_line;
+                ed.caret.sel_anchor_col  = 0;
+                ed.caret.line     = clicked_line;
+                ed.caret.col      = buffer_line_len(ed.buf, clicked_line);
                 ed.mouse_selecting     = false;
                 ed.click_count         = 0;
             } else {
                 if shift_click {
-                    buffer_start_selection(&ed.buf);
+                    buffer_start_selection(ed.buf, &ed.caret);
                 } else {
-                    buffer_clear_selection(&ed.buf);
+                    buffer_clear_selection(ed.buf, &ed.caret);
                     if ed.motion.mode == .Visual || ed.motion.mode == .VisualLine || ed.motion.mode == .Select {
                         ed.motion.mode = .Normal;
                     }
                 }
-                ed.buf.cursor_line = clicked_line;
-                ed.buf.cursor_col  = clicked_col;
-                buffer_clamp_cursor(&ed.buf);
+                ed.caret.line = clicked_line;
+                ed.caret.col  = clicked_col;
+                buffer_clamp_cursor(ed.buf, &ed.caret);
                 if !shift_click {
-                    ed.buf.sel_anchor_line = ed.buf.cursor_line;
-                    ed.buf.sel_anchor_col  = ed.buf.cursor_col;
-                    ed.buf.has_sel         = true;
+                    ed.caret.sel_anchor_line = ed.caret.line;
+                    ed.caret.sel_anchor_col  = ed.caret.col;
+                    ed.caret.has_sel         = true;
                 }
                 ed.mouse_selecting = true;
             }
@@ -380,18 +390,18 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
     if ed.mouse_selecting {
         if raylib.IsMouseButtonDown(.LEFT) {
             dl, dc := mouse_pos_to_line_col(ed, rect, mpos);
-            ed.buf.cursor_line = dl;
-            ed.buf.cursor_col  = dc;
-            buffer_clamp_cursor(&ed.buf);
+            ed.caret.line = dl;
+            ed.caret.col  = dc;
+            buffer_clamp_cursor(ed.buf, &ed.caret);
         } else {
             ed.mouse_selecting = false;
-            if ed.buf.sel_anchor_line == ed.buf.cursor_line && ed.buf.sel_anchor_col == ed.buf.cursor_col {
-                buffer_clear_selection(&ed.buf);
+            if ed.caret.sel_anchor_line == ed.caret.line && ed.caret.sel_anchor_col == ed.caret.col {
+                buffer_clear_selection(ed.buf, &ed.caret);
             }
         }
     }
     if track_pointer_nav {
-        nav_remember_pointer_jump(&ed.nav, ed.buf.path, pointer_from_line, pointer_from_col, ed.buf.cursor_line, ed.buf.cursor_col);
+        nav_remember_pointer_jump(&g_nav, ed.buf.path, pointer_from_line, pointer_from_col, ed.caret.line, ed.caret.col);
     }
 
     if !focused do return ev;
@@ -419,7 +429,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
         }
         if raylib.IsKeyPressed(.ENTER) || raylib.IsKeyPressed(.TAB) {
             item := &lsp_c.completions[lsp_c.comp_selected];
-            apply_completion_insert(&ed.buf, item.insert_text);
+            apply_completion_insert(ed.buf, &ed.caret, item.insert_text);
             lsp_c.comp_open = false;
             ev.buffer_modified = true;
             ed.last_version = ed.buf.version;
@@ -429,59 +439,59 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
 
     // Global editor shortcuts (work in all motion modes)
     if ctrl && raylib.IsKeyPressed(.S) {
-        if buffer_save_file(&ed.buf) {
+        if buffer_save_file(ed.buf) {
             ev.buffer_saved = true;
             ev.buffer_modified = true;
         }
         return ev;
     }
     if ctrl && ((shift && raylib.IsKeyPressed(.Z)) || raylib.IsKeyPressed(.Y)) {
-        if buffer_redo(&ed.buf) {
+        if buffer_redo(ed.buf, &ed.caret) {
             ev.buffer_modified = true;
             editor_ensure_cursor_visible(ed, rect.h);
         }
         return ev;
     }
     if ctrl && !shift && raylib.IsKeyPressed(.Z) {
-        if buffer_undo(&ed.buf) {
+        if buffer_undo(ed.buf, &ed.caret) {
             ev.buffer_modified = true;
             editor_ensure_cursor_visible(ed, rect.h);
         }
         return ev;
     }
     if ctrl && raylib.IsKeyPressed(.A) {
-        buffer_select_all(&ed.buf);
+        buffer_select_all(ed.buf, &ed.caret);
         return ev;
     }
     // In Helix Normal/Select mode, Ctrl+C toggles line comment; otherwise Ctrl+C copies
     if ctrl && raylib.IsKeyPressed(.C) {
         if ed.motion.style == .Helix && !in_insert {
-            act := motion_handle_ctrl_key(&ed.motion, &ed.buf, 'c', page_lines);
+            act := motion_handle_ctrl_key(&ed.motion, ed.buf, &ed.caret, 'c', page_lines);
             if act.buffer_modified do ev.buffer_modified = true;
             return ev;
         }
-        sl, sc, el, ec, lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
+        sl, sc, el, ec, lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
         txt := "";
         if has_v {
-            if lw do txt = buffer_yank_lines_range(&ed.buf, sl, el, context.temp_allocator);
-            else  do txt = buffer_get_range_text(&ed.buf, sl, sc, el, ec, context.temp_allocator);
+            if lw do txt = buffer_yank_lines_range(ed.buf, sl, el, context.temp_allocator);
+            else  do txt = buffer_get_range_text(ed.buf, sl, sc, el, ec, context.temp_allocator);
         } else {
-            txt = buffer_get_selected_text(&ed.buf, context.temp_allocator);
+            txt = buffer_get_selected_text(ed.buf, &ed.caret, context.temp_allocator);
         }
         clipboard_set_str(txt);
         return ev;
     }
     if ctrl && raylib.IsKeyPressed(.X) {
-        sl, sc, el, ec, lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
+        sl, sc, el, ec, lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
         if has_v {
-            txt := buffer_yank_lines_range(&ed.buf, sl, el, context.temp_allocator) if lw else buffer_get_range_text(&ed.buf, sl, sc, el, ec, context.temp_allocator);
+            txt := buffer_yank_lines_range(ed.buf, sl, el, context.temp_allocator) if lw else buffer_get_range_text(ed.buf, sl, sc, el, ec, context.temp_allocator);
             clipboard_set_str(txt);
-            if lw do buffer_delete_lines_range(&ed.buf, sl, el, true);
-            else  do buffer_delete_range(&ed.buf, sl, sc, el, ec, true);
+            if lw do buffer_delete_lines_range(ed.buf, &ed.caret, sl, el, true);
+            else  do buffer_delete_range(ed.buf, &ed.caret, sl, sc, el, ec, true);
         } else {
-            txt := buffer_get_selected_text(&ed.buf, context.temp_allocator);
+            txt := buffer_get_selected_text(ed.buf, &ed.caret, context.temp_allocator);
             clipboard_set_str(txt);
-            buffer_delete_line(&ed.buf);
+            buffer_delete_line(ed.buf, &ed.caret);
         }
         if ed.motion.mode == .Visual || ed.motion.mode == .VisualLine || ed.motion.mode == .Select {
             ed.motion.mode = .Normal;
@@ -494,7 +504,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
     if ctrl && raylib.IsKeyPressed(.V) {
         clip := clipboard_get_str(context.temp_allocator);
         if clip.count > 0 {
-            buffer_insert_text(&ed.buf, clip);
+            buffer_insert_text(ed.buf, &ed.caret, clip);
             ev.buffer_modified = true;
             ed.last_version = ed.buf.version;
             editor_ensure_cursor_visible(ed, rect.h);
@@ -503,41 +513,41 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
         return ev;
     }
     if ctrl && raylib.IsKeyPressed(.SLASH) {
-        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
-        if !has_v { sl = ed.buf.cursor_line; el = ed.buf.cursor_line; }
-        buffer_toggle_comment_lines(&ed.buf, sl, el);
+        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
+        if !has_v { sl = ed.caret.line; el = ed.caret.line; }
+        buffer_toggle_comment_lines(ed.buf, &ed.caret, sl, el);
         ev.buffer_modified = true;
         return ev;
     }
     if ctrl && shift && raylib.IsKeyPressed(.K) {
-        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
-        if !has_v { sl = ed.buf.cursor_line; el = ed.buf.cursor_line; }
-        buffer_delete_lines_range(&ed.buf, sl, el, true);
+        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
+        if !has_v { sl = ed.caret.line; el = ed.caret.line; }
+        buffer_delete_lines_range(ed.buf, &ed.caret, sl, el, true);
         ev.buffer_modified = true;
         editor_ensure_cursor_visible(ed, rect.h);
         return ev;
     }
     if in_insert && ctrl && !shift && raylib.IsKeyPressed(.D) {
-        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
-        if !has_v { sl = ed.buf.cursor_line; el = ed.buf.cursor_line; }
-        buffer_duplicate_lines(&ed.buf, sl, el);
+        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
+        if !has_v { sl = ed.caret.line; el = ed.caret.line; }
+        buffer_duplicate_lines(ed.buf, &ed.caret, sl, el);
         ev.buffer_modified = true;
         editor_ensure_cursor_visible(ed, rect.h);
         return ev;
     }
     if alt && key_trig(.UP) {
-        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
-        if !has_v { sl = ed.buf.cursor_line; el = ed.buf.cursor_line; }
-        if buffer_move_lines_up(&ed.buf, sl, el) {
+        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
+        if !has_v { sl = ed.caret.line; el = ed.caret.line; }
+        if buffer_move_lines_up(ed.buf, &ed.caret, sl, el) {
             ev.buffer_modified = true;
             editor_ensure_cursor_visible(ed, rect.h);
         }
         return ev;
     }
     if alt && key_trig(.DOWN) {
-        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, &ed.buf);
-        if !has_v { sl = ed.buf.cursor_line; el = ed.buf.cursor_line; }
-        if buffer_move_lines_down(&ed.buf, sl, el) {
+        sl, _sc, el, _ec, _lw, has_v := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
+        if !has_v { sl = ed.caret.line; el = ed.caret.line; }
+        if buffer_move_lines_down(ed.buf, &ed.caret, sl, el) {
             ev.buffer_modified = true;
             editor_ensure_cursor_visible(ed, rect.h);
         }
@@ -555,84 +565,84 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
     // Navigation keys work in all modes (hold Shift to extend selection; Ctrl+Arrows jump words)
     shift_nav := shift;
     if !alt && key_trig(.UP) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
-        ed.buf.cursor_line -= 1;
-        buffer_clamp_cursor(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
+        ed.caret.line -= 1;
+        buffer_clamp_cursor(ed.buf, &ed.caret);
         editor_ensure_cursor_visible(ed, rect.h);
         ed.blink_timer = 0.0;
     }
     if !alt && key_trig(.DOWN) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
-        ed.buf.cursor_line += 1;
-        buffer_clamp_cursor(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
+        ed.caret.line += 1;
+        buffer_clamp_cursor(ed.buf, &ed.caret);
         editor_ensure_cursor_visible(ed, rect.h);
         ed.blink_timer = 0.0;
     }
     if !alt && key_trig(.LEFT) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
         if ctrl {
-            buffer_move_word_backward(&ed.buf, false);
+            buffer_move_word_backward(ed.buf, &ed.caret, false);
         } else {
-            if ed.buf.cursor_col > 0 {
-                ed.buf.cursor_col -= 1;
-            } elseif ed.buf.cursor_line > 0 {
-                ed.buf.cursor_line -= 1;
-                ed.buf.cursor_col = ed.buf.lines[ed.buf.cursor_line].count;
+            if ed.caret.col > 0 {
+                ed.caret.col -= 1;
+            } elseif ed.caret.line > 0 {
+                ed.caret.line -= 1;
+                ed.caret.col = ed.buf.lines[ed.caret.line].count;
             }
         }
         editor_ensure_cursor_visible(ed, rect.h);
         ed.blink_timer = 0.0;
     }
     if !alt && key_trig(.RIGHT) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
         if ctrl {
-            buffer_move_word_right_cua(&ed.buf);
+            buffer_move_word_right_cua(ed.buf, &ed.caret);
         } else {
-            cur_len := ed.buf.lines[ed.buf.cursor_line].count;
-            if ed.buf.cursor_col < cur_len {
-                ed.buf.cursor_col += 1;
-            } elseif ed.buf.cursor_line + 1 < ed.buf.lines.count {
-                ed.buf.cursor_line += 1;
-                ed.buf.cursor_col = 0;
+            cur_len := ed.buf.lines[ed.caret.line].count;
+            if ed.caret.col < cur_len {
+                ed.caret.col += 1;
+            } elseif ed.caret.line + 1 < ed.buf.lines.count {
+                ed.caret.line += 1;
+                ed.caret.col = 0;
             }
         }
         editor_ensure_cursor_visible(ed, rect.h);
         ed.blink_timer = 0.0;
     }
     if raylib.IsKeyPressed(.HOME) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
         if ctrl {
-            ed.buf.cursor_line = 0;
-            ed.buf.cursor_col  = 0;
+            ed.caret.line = 0;
+            ed.caret.col  = 0;
             editor_ensure_cursor_visible(ed, rect.h);
         } else {
             // Smart Home: toggle between first non-whitespace and column 0
-            nw := buffer_line_first_non_ws(&ed.buf, ed.buf.cursor_line);
-            ed.buf.cursor_col = 0 if ed.buf.cursor_col == nw else nw;
+            nw := buffer_line_first_non_ws(ed.buf, ed.caret.line);
+            ed.caret.col = 0 if ed.caret.col == nw else nw;
         }
         ed.blink_timer = 0.0;
     }
     if raylib.IsKeyPressed(.END) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
         if ctrl {
-            ed.buf.cursor_line = ed.buf.lines.count - 1;
-            ed.buf.cursor_col  = ed.buf.lines[ed.buf.cursor_line].count;
+            ed.caret.line = ed.buf.lines.count - 1;
+            ed.caret.col  = ed.buf.lines[ed.caret.line].count;
             editor_ensure_cursor_visible(ed, rect.h);
         } else {
-            ed.buf.cursor_col = ed.buf.lines[ed.buf.cursor_line].count;
+            ed.caret.col = ed.buf.lines[ed.caret.line].count;
         }
         ed.blink_timer = 0.0;
     }
     if raylib.IsKeyPressed(.PAGE_UP) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
-        ed.buf.cursor_line -= page_lines;
-        buffer_clamp_cursor(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
+        ed.caret.line -= page_lines;
+        buffer_clamp_cursor(ed.buf, &ed.caret);
         editor_ensure_cursor_visible(ed, rect.h);
     }
     if raylib.IsKeyPressed(.PAGE_DOWN) {
-        if shift_nav do buffer_start_selection(&ed.buf); else do buffer_clear_selection(&ed.buf);
-        ed.buf.cursor_line += page_lines;
-        buffer_clamp_cursor(&ed.buf);
+        if shift_nav do buffer_start_selection(ed.buf, &ed.caret); else do buffer_clear_selection(ed.buf, &ed.caret);
+        ed.caret.line += page_lines;
+        buffer_clamp_cursor(ed.buf, &ed.caret);
         editor_ensure_cursor_visible(ed, rect.h);
     }
 
@@ -642,7 +652,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
                 lsp_c.hover_visible = false;
                 lsp_c.comp_open = false;
             }
-            motion_handle_escape(&ed.motion, &ed.buf);
+            motion_handle_escape(&ed.motion, ed.buf, &ed.caret);
             // Drain char queue so Esc doesn't leak
             while raylib.GetCharPressed() > 0 {}
         } else {
@@ -651,46 +661,46 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
                 ch := raylib.GetCharPressed();
                 if ch <= 0 do break;
                 if !ctrl && !alt && ch >= 32 && ch < 127 {
-                    buffer_delete_selection(&ed.buf);
-                    buffer_insert_char(&ed.buf, cast(u8) ch);
+                    buffer_delete_selection(ed.buf, &ed.caret);
+                    buffer_insert_char(ed.buf, &ed.caret, cast(u8) ch);
                     ed.blink_timer = 0.0;
                     editor_ensure_cursor_visible(ed, rect.h);
                 }
             }
             if key_trig(.ENTER) || key_trig(.KP_ENTER) {
-                buffer_delete_selection(&ed.buf);
-                buffer_insert_newline(&ed.buf, settings.g_settings.auto_indent);
+                buffer_delete_selection(ed.buf, &ed.caret);
+                buffer_insert_newline(ed.buf, &ed.caret, settings.g_settings.auto_indent);
                 ed.blink_timer = 0.0;
                 editor_ensure_cursor_visible(ed, rect.h);
             }
             if key_trig(.TAB) {
                 spaces := settings.g_settings.tab_size;
                 if spaces < 1 do spaces = 2;
-                sl, _sc, el, _ec, has_s := buffer_get_selection_bounds(&ed.buf);
+                sl, _sc, el, _ec, has_s := buffer_get_selection_bounds(ed.buf, &ed.caret);
                 if shift {
-                    l0 := sl if has_s else ed.buf.cursor_line;
-                    l1 := el if has_s else ed.buf.cursor_line;
-                    buffer_dedent_lines(&ed.buf, l0, l1, spaces);
+                    l0 := sl if has_s else ed.caret.line;
+                    l1 := el if has_s else ed.caret.line;
+                    buffer_dedent_lines(ed.buf, &ed.caret, l0, l1, spaces);
                 } elseif has_s && sl != el {
-                    buffer_indent_lines(&ed.buf, sl, el, spaces);
+                    buffer_indent_lines(ed.buf, &ed.caret, sl, el, spaces);
                 } else {
-                    buffer_delete_selection(&ed.buf);
-                    for _ in 0 .. spaces do buffer_insert_char(&ed.buf, ' ');
+                    buffer_delete_selection(ed.buf, &ed.caret);
+                    for _ in 0 .. spaces do buffer_insert_char(ed.buf, &ed.caret, ' ');
                 }
                 ed.blink_timer = 0.0;
             }
             if key_trig(.BACKSPACE) {
-                if !buffer_delete_selection(&ed.buf) {
-                    if ctrl do buffer_delete_word_backward(&ed.buf);
-                    else    do buffer_backspace(&ed.buf);
+                if !buffer_delete_selection(ed.buf, &ed.caret) {
+                    if ctrl do buffer_delete_word_backward(ed.buf, &ed.caret);
+                    else    do buffer_backspace(ed.buf, &ed.caret);
                 }
                 ed.blink_timer = 0.0;
                 editor_ensure_cursor_visible(ed, rect.h);
             }
             if key_trig(.DELETE) {
-                if !buffer_delete_selection(&ed.buf) {
-                    if ctrl do buffer_delete_word_forward(&ed.buf);
-                    else    do buffer_delete_char(&ed.buf);
+                if !buffer_delete_selection(ed.buf, &ed.caret) {
+                    if ctrl do buffer_delete_word_forward(ed.buf, &ed.caret);
+                    else    do buffer_delete_char(ed.buf, &ed.caret);
                 }
                 ed.blink_timer = 0.0;
             }
@@ -702,7 +712,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
                 lsp_c.hover_visible = false;
                 lsp_c.comp_open = false;
             }
-            motion_handle_escape(&ed.motion, &ed.buf);
+            motion_handle_escape(&ed.motion, ed.buf, &ed.caret);
             while raylib.GetCharPressed() > 0 {}
         }
 
@@ -715,7 +725,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
             elseif raylib.IsKeyPressed(.F) do ctrl_ch = 'f';
             elseif raylib.IsKeyPressed(.B) do ctrl_ch = 'b';
             if ctrl_ch != 0 {
-                act := motion_handle_ctrl_key(&ed.motion, &ed.buf, ctrl_ch, page_lines);
+                act := motion_handle_ctrl_key(&ed.motion, ed.buf, &ed.caret, ctrl_ch, page_lines);
                 if act.scroll_cursor do editor_ensure_cursor_visible(ed, rect.h);
                 ed.blink_timer = 0.0;
             }
@@ -728,7 +738,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
             elseif raylib.IsKeyPressed(.D)     do alt_ch = 'd';
             elseif raylib.IsKeyPressed(.GRAVE) do alt_ch = '`';
             if alt_ch != 0 {
-                act := motion_handle_alt_key(&ed.motion, &ed.buf, alt_ch);
+                act := motion_handle_alt_key(&ed.motion, ed.buf, &ed.caret, alt_ch);
                 if act.scroll_cursor do editor_ensure_cursor_visible(ed, rect.h);
                 ed.blink_timer = 0.0;
             }
@@ -742,7 +752,7 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
             c := cast(u8) ch;
             clip_s := clipboard_get_str(context.temp_allocator) if (c == 'p' || c == 'P') else "";
             act := motion_handle_char(
-                &ed.motion, &ed.buf, c, clip_s,
+                &ed.motion, ed.buf, &ed.caret, c, clip_s,
                 settings.g_settings.tab_size,
                 settings.g_settings.auto_indent
             );
@@ -760,9 +770,9 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
         ed.last_version = ed.buf.version;
         ev.buffer_modified = true;
     }
-    if ed.buf.cursor_line != ed.last_line || ed.buf.cursor_col != ed.last_col {
-        ed.last_line = ed.buf.cursor_line;
-        ed.last_col  = ed.buf.cursor_col;
+    if ed.caret.line != ed.last_line || ed.caret.col != ed.last_col {
+        ed.last_line = ed.caret.line;
+        ed.last_col  = ed.caret.col;
         editor_ensure_cursor_visible_x(ed, rect.w);
         ev.cursor_moved = true;
     }
@@ -771,23 +781,23 @@ editor_update :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, dt: f32, bl
 }
 
 #local
-apply_completion_insert :: (b: &TextBuffer, text: str) {
-    buffer_push_undo(b);
-    buffer_clamp_cursor(b);
-    ln := &b.lines[b.cursor_line];
+apply_completion_insert :: (b: &TextBuffer, caret: &Caret, text: str) {
+    buffer_push_undo(b, caret);
+    buffer_clamp_cursor(b, caret);
+    ln := &b.lines[caret.line];
     // Backtrack over partial identifier before cursor so completion replaces prefix cleanly
-    start := b.cursor_col;
+    start := caret.col;
     while start > 0 {
         ch := ln.data[start - 1];
         is_id := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
         if !is_id do break;
         start -= 1;
     }
-    while b.cursor_col > start {
-        buffer_backspace(b);
+    while caret.col > start {
+        buffer_backspace(b, caret);
     }
     for i in 0 .. text.count {
-        buffer_insert_char(b, text[i]);
+        buffer_insert_char(b, caret, text[i]);
     }
 }
 
@@ -839,7 +849,7 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
             lnum := core.tprintf("{}", line_1);
             ln_fs := ed.font_size * 0.85f;
             ln_w := theme.measure_text(lnum, ln_fs);
-            ln_col := theme.get_color(.TextPrimary) if li == ed.buf.cursor_line else theme.get_color(.TextDisabled);
+            ln_col := theme.get_color(.TextPrimary) if li == ed.caret.line else theme.get_color(.TextDisabled);
             theme.draw_text(rect.x + ed.gutter_width - ln_w - 8.0f, ly + (ed.line_height - ln_fs) * 0.45f, lnum, ln_fs, ln_col);
         }
     }
@@ -847,7 +857,7 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
     // Pass 2: Clipped code viewport (prevents horizontally scrolled text from bleeding into gutter)
     raylib.BeginScissorMode(cast(i32) code_clip_x, cast(i32) rect.y, cast(i32) code_clip_w, cast(i32) rect.h);
 
-    sel_sl, sel_sc, sel_el, sel_ec, sel_lw, has_sel := motion_get_visual_bounds(&ed.motion, &ed.buf);
+    sel_sl, sel_sc, sel_el, sel_ec, sel_lw, has_sel := motion_get_visual_bounds(&ed.motion, ed.buf, &ed.caret);
 
     acc_y2: f32 = 0.0f;
     for li in 0 .. ed.buf.lines.count {
@@ -860,7 +870,7 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
         line_1 := cast(u32) (li + 1);
 
         // Highlight active line
-        if settings.g_settings.highlight_current_line && li == ed.buf.cursor_line {
+        if settings.g_settings.highlight_current_line && li == ed.caret.line {
             theme.draw_rect(code_clip_x, ly - 1.0f, code_clip_w, ed.line_height, theme.get_color(.BgHeader));
         }
 
@@ -943,8 +953,8 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
         }
 
         // Cursor rendering
-        if li == ed.buf.cursor_line {
-            cur_col := ed.buf.cursor_col if ed.buf.cursor_col <= line_str.count else line_str.count;
+        if li == ed.caret.line {
+            cur_col := ed.caret.col if ed.caret.col <= line_str.count else line_str.count;
             cur_x := code_x + layout_prefix(lay, cur_col);
             cur_screen_x = cur_x;
             cur_screen_y = ly;
@@ -978,12 +988,16 @@ editor_draw :: (ed: &EditorView, rect: wm.PaneRect, focused: bool, lsp_c: &lsp.L
     raylib.BeginScissorMode(cast(i32) rect.x, cast(i32) rect.y, cast(i32) rect.w, cast(i32) rect.h);
 
     // Floating LSP Hover Tooltip (`K`)
-    if lsp_c != null && lsp_c.hover_visible && lsp_c.hover_text.count > 0 {
+    show_hover := lsp_c != null && lsp_c.hover_visible && lsp_c.hover_text.count > 0 &&
+        (lsp_c.hover_view == 0 || lsp_c.hover_view == ed.id);
+    if show_hover {
         draw_hover_popup(rect, cur_screen_x, cur_screen_y, ed.line_height, lsp_c.hover_text);
     }
 
     // Floating LSP Completion Popup (`Ctrl+Space`)
-    if lsp_c != null && lsp_c.comp_open && lsp_c.completions.count > 0 {
+    show_comp := lsp_c != null && lsp_c.comp_open && lsp_c.completions.count > 0 &&
+        (lsp_c.comp_view == 0 || lsp_c.comp_view == ed.id);
+    if show_comp {
         draw_completion_popup(rect, cur_screen_x, cur_screen_y, ed.line_height, lsp_c);
     }
 }

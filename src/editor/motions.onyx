@@ -90,7 +90,7 @@ motion_init :: (m: &MotionState, style: MotionStyle = .Vim) {
     m.helix_line_sel = false;
 }
 
-motion_set_style :: (m: &MotionState, style: MotionStyle, b: &TextBuffer = null) {
+motion_set_style :: (m: &MotionState, style: MotionStyle, b: &TextBuffer = null, caret: &Caret = null) {
     if m.style == style do return;
     m.style          = style;
     m.count          = 0;
@@ -102,8 +102,8 @@ motion_set_style :: (m: &MotionState, style: MotionStyle, b: &TextBuffer = null)
     } else {
         m.mode = .Normal;
         if b != null {
-            buffer_clear_selection(b);
-            if style == .Vim do vim_clamp_normal_cursor(b);
+            buffer_clear_selection(b, caret);
+            if style == .Vim do vim_clamp_normal_cursor(b, caret);
         }
     }
 }
@@ -174,21 +174,21 @@ motion_status_label :: (m: &MotionState, allocator := context.temp_allocator) ->
 }
 
 /// Returns normalized visual selection bounds [sl:sc, el:ec) for rendering & operations.
-motion_get_visual_bounds :: (m: &MotionState, b: &TextBuffer) -> (i32, i32, i32, i32, bool, bool) {
+motion_get_visual_bounds :: (m: &MotionState, b: &TextBuffer, caret: &Caret) -> (i32, i32, i32, i32, bool, bool) {
     if b.lines.count == 0 do return 0, 0, 0, 0, false, false;
     if m.style == .Vim && m.mode == .VisualLine {
-        l0 := b.sel_anchor_line;
-        l1 := b.cursor_line;
+        l0 := caret.sel_anchor_line;
+        l1 := caret.line;
         if l0 > l1 { t := l0; l0 = l1; l1 = t; }
         if l0 < 0 do l0 = 0;
         if l1 >= b.lines.count do l1 = b.lines.count - 1;
         return l0, 0, l1, b.lines[l1].count, true, true;
     }
     if m.style == .Vim && m.mode == .Visual {
-        al := b.sel_anchor_line;
-        ac := b.sel_anchor_col;
-        cl := b.cursor_line;
-        cc := b.cursor_col;
+        al := caret.sel_anchor_line;
+        ac := caret.sel_anchor_col;
+        cl := caret.line;
+        cc := caret.col;
         if al < 0 do al = 0;
         if al >= b.lines.count do al = b.lines.count - 1;
         if cl < 0 do cl = 0;
@@ -203,7 +203,7 @@ motion_get_visual_bounds :: (m: &MotionState, b: &TextBuffer) -> (i32, i32, i32,
         if ec < b.lines[el].count do ec += 1; // Inclusive of char under cursor
         return sl, sc, el, ec, false, true;
     }
-    sl, sc, el, ec, act := buffer_get_selection_bounds(b);
+    sl, sc, el, ec, act := buffer_get_selection_bounds(b, caret);
     return sl, sc, el, ec, false, act;
 }
 
@@ -226,26 +226,26 @@ effective_count :: (m: &MotionState) -> i32 {
 }
 
 #local
-vim_clamp_normal_cursor :: (b: &TextBuffer) {
-    buffer_clamp_cursor(b);
-    ln_len := b.lines[b.cursor_line].count;
-    if ln_len > 0 && b.cursor_col >= ln_len {
-        b.cursor_col = ln_len - 1;
+vim_clamp_normal_cursor :: (b: &TextBuffer, caret: &Caret) {
+    buffer_clamp_cursor(b, caret);
+    ln_len := b.lines[caret.line].count;
+    if ln_len > 0 && caret.col >= ln_len {
+        caret.col = ln_len - 1;
     }
 }
 
 #local
-resolve_text_object :: (b: &TextBuffer, obj_ch: u8, around: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
+resolve_text_object :: (b: &TextBuffer, caret: &Caret, obj_ch: u8, around: bool) -> (sl: i32, sc: i32, el: i32, ec: i32, ok: bool) {
     switch obj_ch {
-        case 'w' do return buffer_find_word_object(b, around, false);
-        case 'W' do return buffer_find_word_object(b, around, true);
-        case '(', ')', 'b' do return buffer_find_delimited_object(b, '(', ')', around);
-        case '{', '}', 'B' do return buffer_find_delimited_object(b, '{', '}', around);
-        case '[', ']'      do return buffer_find_delimited_object(b, '[', ']', around);
-        case '<', '>'      do return buffer_find_delimited_object(b, '<', '>', around);
-        case '"'           do return buffer_find_delimited_object(b, '"', '"', around);
-        case '\''          do return buffer_find_delimited_object(b, '\'', '\'', around);
-        case '`'           do return buffer_find_delimited_object(b, '`', '`', around);
+        case 'w' do return buffer_find_word_object(b, caret, around, false);
+        case 'W' do return buffer_find_word_object(b, caret, around, true);
+        case '(', ')', 'b' do return buffer_find_delimited_object(b, caret, '(', ')', around);
+        case '{', '}', 'B' do return buffer_find_delimited_object(b, caret, '{', '}', around);
+        case '[', ']'      do return buffer_find_delimited_object(b, caret, '[', ']', around);
+        case '<', '>'      do return buffer_find_delimited_object(b, caret, '<', '>', around);
+        case '"'           do return buffer_find_delimited_object(b, caret, '"', '"', around);
+        case '\''          do return buffer_find_delimited_object(b, caret, '\'', '\'', around);
+        case '`'           do return buffer_find_delimited_object(b, caret, '`', '`', around);
         case _             do return 0, 0, 0, 0, false;
     }
 }
@@ -254,40 +254,40 @@ resolve_text_object :: (b: &TextBuffer, obj_ch: u8, around: bool) -> (sl: i32, s
 // Escape & Special / Ctrl Key Handlers
 // -----------------------------------------------------------------------------
 
-motion_handle_escape :: (m: &MotionState, b: &TextBuffer) -> MotionAction {
+motion_handle_escape :: (m: &MotionState, b: &TextBuffer, caret: &Caret) -> MotionAction {
     res: MotionAction;
     motion_clear_pending(m);
     m.helix_line_sel = false;
 
     if m.style == .Normal {
-        buffer_clear_selection(b);
+        buffer_clear_selection(b, caret);
         res.consumed = true;
         return res;
     }
     if m.mode == .Insert {
         m.mode = .Normal;
         if m.style == .Vim {
-            if b.cursor_col > 0 do b.cursor_col -= 1;
-            vim_clamp_normal_cursor(b);
+            if caret.col > 0 do caret.col -= 1;
+            vim_clamp_normal_cursor(b, caret);
         }
-        buffer_clear_selection(b);
+        buffer_clear_selection(b, caret);
         res.consumed = true;
         return res;
     }
     if m.mode == .Visual || m.mode == .VisualLine || m.mode == .Select {
         m.mode = .Normal;
-        buffer_clear_selection(b);
+        buffer_clear_selection(b, caret);
         res.consumed = true;
         return res;
     }
-    buffer_clear_selection(b);
+    buffer_clear_selection(b, caret);
     res.consumed = true;
     return res;
 }
 
 /// Handle Ctrl+<key> shortcuts that are specific to Vim/Helix modal modes.
 /// `key_lower` is ASCII lowercase ('r', 'd', 'u', 'f', 'b', 'c').
-motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, key_lower: u8, page_lines: i32) -> MotionAction {
+motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, caret: &Caret, key_lower: u8, page_lines: i32) -> MotionAction {
     res: MotionAction;
     if m.style == .Normal || m.mode == .Insert do return res;
 
@@ -299,34 +299,34 @@ motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, key_lower: u8, page_
     if m.style == .Vim {
         switch key_lower {
             case 'r' {
-                if buffer_redo(b) {
-                    vim_clamp_normal_cursor(b);
+                if buffer_redo(b, caret) {
+                    vim_clamp_normal_cursor(b, caret);
                     res.buffer_modified = true;
                     res.scroll_cursor   = true;
                 }
                 res.consumed = true;
             }
             case 'd' {
-                b.cursor_line += half;
-                vim_clamp_normal_cursor(b);
+                caret.line += half;
+                vim_clamp_normal_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'u' {
-                b.cursor_line -= half;
-                vim_clamp_normal_cursor(b);
+                caret.line -= half;
+                vim_clamp_normal_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'f' {
-                b.cursor_line += full;
-                vim_clamp_normal_cursor(b);
+                caret.line += full;
+                vim_clamp_normal_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'b' {
-                b.cursor_line -= full;
-                vim_clamp_normal_cursor(b);
+                caret.line -= full;
+                vim_clamp_normal_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
@@ -339,37 +339,37 @@ motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, key_lower: u8, page_
         switch key_lower {
             case 'c' {
                 // Helix signature comment toggle: Ctrl+C
-                sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-                if !act { sl = b.cursor_line; el = b.cursor_line; }
-                buffer_toggle_comment_lines(b, sl, el);
+                sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+                if !act { sl = caret.line; el = caret.line; }
+                buffer_toggle_comment_lines(b, caret, sl, el);
                 res.buffer_modified = true;
                 res.consumed = true;
             }
             case 'd' {
-                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
-                b.cursor_line += half;
-                buffer_clamp_cursor(b);
+                if m.mode == .Select do buffer_start_selection(b, caret); else do buffer_clear_selection(b, caret);
+                caret.line += half;
+                buffer_clamp_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'u' {
-                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
-                b.cursor_line -= half;
-                buffer_clamp_cursor(b);
+                if m.mode == .Select do buffer_start_selection(b, caret); else do buffer_clear_selection(b, caret);
+                caret.line -= half;
+                buffer_clamp_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'f' {
-                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
-                b.cursor_line += full;
-                buffer_clamp_cursor(b);
+                if m.mode == .Select do buffer_start_selection(b, caret); else do buffer_clear_selection(b, caret);
+                caret.line += full;
+                buffer_clamp_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
             case 'b' {
-                if m.mode == .Select do buffer_start_selection(b); else do buffer_clear_selection(b);
-                b.cursor_line -= full;
-                buffer_clamp_cursor(b);
+                if m.mode == .Select do buffer_start_selection(b, caret); else do buffer_clear_selection(b, caret);
+                caret.line -= full;
+                buffer_clamp_cursor(b, caret);
                 res.scroll_cursor = true;
                 res.consumed = true;
             }
@@ -380,30 +380,30 @@ motion_handle_ctrl_key :: (m: &MotionState, b: &TextBuffer, key_lower: u8, page_
 }
 
 /// Handle Alt+<key> shortcuts in Helix mode (`Alt+;` flip selection, `Alt+d` delete without yank, `Alt+`` uppercase).
-motion_handle_alt_key :: (m: &MotionState, b: &TextBuffer, key_ch: u8) -> MotionAction {
+motion_handle_alt_key :: (m: &MotionState, b: &TextBuffer, caret: &Caret, key_ch: u8) -> MotionAction {
     res: MotionAction;
     if m.style != .Helix || m.mode == .Insert do return res;
 
     if key_ch == ';' {
-        if b.has_sel {
-            tl := b.sel_anchor_line; tc := b.sel_anchor_col;
-            b.sel_anchor_line = b.cursor_line;
-            b.sel_anchor_col  = b.cursor_col;
-            b.cursor_line     = tl;
-            b.cursor_col      = tc;
+        if caret.has_sel {
+            tl := caret.sel_anchor_line; tc := caret.sel_anchor_col;
+            caret.sel_anchor_line = caret.line;
+            caret.sel_anchor_col  = caret.col;
+            caret.line     = tl;
+            caret.col      = tc;
             res.scroll_cursor = true;
         }
         res.consumed = true;
     } elseif key_ch == 'd' {
-        helix_apply_delete(m, b, false, false, &res);
+        helix_apply_delete(m, b, caret, false, false, &res);
         res.consumed = true;
     } elseif key_ch == '`' {
-        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
         if !act {
-            sl = b.cursor_line; sc = b.cursor_col;
-            el = b.cursor_line; ec = b.cursor_col + 1;
+            sl = caret.line; sc = caret.col;
+            el = caret.line; ec = caret.col + 1;
         }
-        buffer_change_case_range(b, sl, sc, el, ec, 2);
+        buffer_change_case_range(b, caret, sl, sc, el, ec, 2);
         res.buffer_modified = true;
         res.consumed = true;
     }
@@ -416,14 +416,14 @@ motion_handle_alt_key :: (m: &MotionState, b: &TextBuffer, key_ch: u8) -> Motion
 
 motion_handle_char :: (
     m: &MotionState,
-    b: &TextBuffer,
+    b: &TextBuffer, caret: &Caret,
     ch: u8,
     clip_text: str = "",
     tab_size: i32 = 4,
     auto_indent: bool = true
 ) -> MotionAction {
-    if m.style == .Vim   do return vim_handle_char(m, b, ch, clip_text, tab_size, auto_indent);
-    if m.style == .Helix do return helix_handle_char(m, b, ch, clip_text, tab_size, auto_indent);
+    if m.style == .Vim   do return vim_handle_char(m, b, caret, ch, clip_text, tab_size, auto_indent);
+    if m.style == .Helix do return helix_handle_char(m, b, caret, ch, clip_text, tab_size, auto_indent);
     return .{};
 }
 
@@ -433,7 +433,7 @@ motion_handle_char :: (
 
 #local
 vim_apply_op_range :: (
-    m: &MotionState, b: &TextBuffer,
+    m: &MotionState, b: &TextBuffer, caret: &Caret,
     op: PendingOp,
     sl, sc, el, ec: i32,
     linewise: bool,
@@ -450,21 +450,21 @@ vim_apply_op_range :: (
                 set_register(m, txt, false);
             }
             res.yank_to_clip = true;
-            b.cursor_line = sl;
-            b.cursor_col  = sc;
-            vim_clamp_normal_cursor(b);
+            caret.line = sl;
+            caret.col  = sc;
+            vim_clamp_normal_cursor(b, caret);
         }
         case .Delete {
             if linewise {
                 txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
                 set_register(m, txt, true);
-                buffer_delete_lines_range(b, sl, el, true);
+                buffer_delete_lines_range(b, caret, sl, el, true);
             } else {
                 txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
                 set_register(m, txt, false);
-                buffer_delete_range(b, sl, sc, el, ec, true);
+                buffer_delete_range(b, caret, sl, sc, el, ec, true);
             }
-            vim_clamp_normal_cursor(b);
+            vim_clamp_normal_cursor(b, caret);
             res.yank_to_clip    = true;
             res.buffer_modified = true;
             res.scroll_cursor   = true;
@@ -473,7 +473,7 @@ vim_apply_op_range :: (
             if linewise {
                 txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
                 set_register(m, txt, true);
-                buffer_push_undo(b);
+                buffer_push_undo(b, caret);
                 // Keep indentation of first line, clear lines sl..el into one blank indented line
                 indent := buffer_line_first_non_ws(b, sl);
                 if el > sl {
@@ -483,15 +483,15 @@ vim_apply_op_range :: (
                     }
                 }
                 b.lines[sl].count = indent;
-                b.cursor_line = sl;
-                b.cursor_col  = indent;
-                b.has_sel     = false;
+                caret.line = sl;
+                caret.col  = indent;
+                caret.has_sel     = false;
                 b.dirty       = true;
                 b.version    += 1;
             } else {
                 txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
                 set_register(m, txt, false);
-                buffer_delete_range(b, sl, sc, el, ec, true);
+                buffer_delete_range(b, caret, sl, sc, el, ec, true);
             }
             m.mode = .Insert;
             res.yank_to_clip    = true;
@@ -499,11 +499,11 @@ vim_apply_op_range :: (
             res.scroll_cursor   = true;
         }
         case .Indent {
-            buffer_indent_lines(b, sl, el, tab_size);
+            buffer_indent_lines(b, caret, sl, el, tab_size);
             res.buffer_modified = true;
         }
         case .Dedent {
-            buffer_dedent_lines(b, sl, el, tab_size);
+            buffer_dedent_lines(b, caret, sl, el, tab_size);
             res.buffer_modified = true;
         }
         case _ {}
@@ -512,102 +512,102 @@ vim_apply_op_range :: (
 
 #local
 vim_execute_motion :: (
-    m: &MotionState, b: &TextBuffer,
+    m: &MotionState, b: &TextBuffer, caret: &Caret,
     ch: u8, count: i32,
     for_op: PendingOp
 ) -> (moved: bool, linewise: bool, inclusive: bool) {
     switch ch {
         case 'h' {
             for _ in 0 .. count {
-                if b.cursor_col > 0 do b.cursor_col -= 1;
+                if caret.col > 0 do caret.col -= 1;
             }
             return true, false, false;
         }
         case 'l' {
             for _ in 0 .. count {
-                b.cursor_col += 1;
+                caret.col += 1;
             }
-            if for_op == .None do vim_clamp_normal_cursor(b); else do buffer_clamp_cursor(b);
+            if for_op == .None do vim_clamp_normal_cursor(b, caret); else do buffer_clamp_cursor(b, caret);
             return true, false, false;
         }
         case 'j' {
-            b.cursor_line += count;
-            vim_clamp_normal_cursor(b);
+            caret.line += count;
+            vim_clamp_normal_cursor(b, caret);
             return true, true, false;
         }
         case 'k' {
-            b.cursor_line -= count;
-            vim_clamp_normal_cursor(b);
+            caret.line -= count;
+            vim_clamp_normal_cursor(b, caret);
             return true, true, false;
         }
         case '0' {
-            b.cursor_col = 0;
+            caret.col = 0;
             return true, false, false;
         }
         case '^', '_' {
-            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            caret.col = buffer_line_first_non_ws(b, caret.line);
             return true, false, false;
         }
         case '$' {
             if count > 1 {
-                b.cursor_line += count - 1;
-                buffer_clamp_cursor(b);
+                caret.line += count - 1;
+                buffer_clamp_cursor(b, caret);
             }
-            ln_len := b.lines[b.cursor_line].count;
+            ln_len := b.lines[caret.line].count;
             if for_op != .None {
-                b.cursor_col = ln_len;
+                caret.col = ln_len;
                 return true, false, false;
             }
-            b.cursor_col = (ln_len - 1) if ln_len > 0 else 0;
+            caret.col = (ln_len - 1) if ln_len > 0 else 0;
             return true, false, true;
         }
         case 'w' {
-            for _ in 0 .. count do buffer_move_word_forward(b, false);
+            for _ in 0 .. count do buffer_move_word_forward(b, caret, false);
             return true, false, false;
         }
         case 'W' {
-            for _ in 0 .. count do buffer_move_word_forward(b, true);
+            for _ in 0 .. count do buffer_move_word_forward(b, caret, true);
             return true, false, false;
         }
         case 'b' {
-            for _ in 0 .. count do buffer_move_word_backward(b, false);
+            for _ in 0 .. count do buffer_move_word_backward(b, caret, false);
             return true, false, false;
         }
         case 'B' {
-            for _ in 0 .. count do buffer_move_word_backward(b, true);
+            for _ in 0 .. count do buffer_move_word_backward(b, caret, true);
             return true, false, false;
         }
         case 'e' {
-            for _ in 0 .. count do buffer_move_word_end(b, false);
+            for _ in 0 .. count do buffer_move_word_end(b, caret, false);
             return true, false, true;
         }
         case 'E' {
-            for _ in 0 .. count do buffer_move_word_end(b, true);
+            for _ in 0 .. count do buffer_move_word_end(b, caret, true);
             return true, false, true;
         }
         case 'G' {
             if m.count > 0 {
-                b.cursor_line = m.count - 1;
+                caret.line = m.count - 1;
             } else {
-                b.cursor_line = b.lines.count - 1;
+                caret.line = b.lines.count - 1;
             }
-            buffer_clamp_cursor(b);
-            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            buffer_clamp_cursor(b, caret);
+            caret.col = buffer_line_first_non_ws(b, caret.line);
             return true, true, false;
         }
         case '{' {
-            for _ in 0 .. count do buffer_move_paragraph(b, false);
+            for _ in 0 .. count do buffer_move_paragraph(b, caret, false);
             return true, true, false;
         }
         case '}' {
-            for _ in 0 .. count do buffer_move_paragraph(b, true);
+            for _ in 0 .. count do buffer_move_paragraph(b, caret, true);
             return true, true, false;
         }
         case '%' {
-            ml, mc, ok := buffer_find_matching_bracket(b);
+            ml, mc, ok := buffer_find_matching_bracket(b, caret);
             if ok {
-                b.cursor_line = ml;
-                b.cursor_col  = mc;
+                caret.line = ml;
+                caret.col  = mc;
                 return true, false, true;
             }
             return false, false, false;
@@ -617,9 +617,9 @@ vim_execute_motion :: (
             fwd := m.last_find_fwd if ch == ';' else !m.last_find_fwd;
             found_any := false;
             for _ in 0 .. count {
-                fc, ok := buffer_find_char_on_line(b, m.last_find_ch, fwd, m.last_find_till);
+                fc, ok := buffer_find_char_on_line(b, caret, m.last_find_ch, fwd, m.last_find_till);
                 if ok {
-                    b.cursor_col = fc;
+                    caret.col = fc;
                     found_any = true;
                 }
             }
@@ -631,7 +631,7 @@ vim_execute_motion :: (
 
 #local
 vim_finish_motion_with_op :: (
-    m: &MotionState, b: &TextBuffer,
+    m: &MotionState, b: &TextBuffer, caret: &Caret,
     start_line, start_col: i32,
     linewise, inclusive: bool,
     tab_size: i32,
@@ -640,13 +640,13 @@ vim_finish_motion_with_op :: (
     op := m.pending_op;
     motion_clear_pending(m);
     if op == .None {
-        if m.mode == .Normal do vim_clamp_normal_cursor(b);
+        if m.mode == .Normal do vim_clamp_normal_cursor(b, caret);
         res.scroll_cursor = true;
         return;
     }
 
-    el := b.cursor_line;
-    ec := b.cursor_col;
+    el := caret.line;
+    ec := caret.col;
     sl := start_line;
     sc := start_col;
     if sl > el || (sl == el && sc > ec) {
@@ -655,12 +655,12 @@ vim_finish_motion_with_op :: (
     if !linewise && inclusive {
         if ec < b.lines[el].count do ec += 1;
     }
-    vim_apply_op_range(m, b, op, sl, sc, el, ec, linewise, tab_size, res);
+    vim_apply_op_range(m, b, caret, op, sl, sc, el, ec, linewise, tab_size, res);
 }
 
 #local
 vim_handle_char :: (
-    m: &MotionState, b: &TextBuffer,
+    m: &MotionState, b: &TextBuffer, caret: &Caret,
     ch: u8, clip_text: str,
     tab_size: i32, auto_indent: bool
 ) -> MotionAction {
@@ -673,19 +673,19 @@ vim_handle_char :: (
         cnt := effective_count(m);
         motion_clear_pending(m);
         if m.mode == .Visual || m.mode == .VisualLine {
-            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
             if act {
-                buffer_replace_range_with_char(b, sl, sc, el, ec, ch);
+                buffer_replace_range_with_char(b, caret, sl, sc, el, ec, ch);
                 m.mode = .Normal;
-                b.has_sel = false;
+                caret.has_sel = false;
                 res.buffer_modified = true;
             }
         } else {
-            ln := &b.lines[b.cursor_line];
-            if b.cursor_col < ln.count {
-                end_c := b.cursor_col + cnt;
+            ln := &b.lines[caret.line];
+            if caret.col < ln.count {
+                end_c := caret.col + cnt;
                 if end_c > ln.count do end_c = ln.count;
-                buffer_replace_range_with_char(b, b.cursor_line, b.cursor_col, b.cursor_line, end_c, ch);
+                buffer_replace_range_with_char(b, caret, caret.line, caret.col, caret.line, end_c, ch);
                 res.buffer_modified = true;
             }
         }
@@ -702,17 +702,17 @@ vim_handle_char :: (
         m.last_find_till = till;
 
         cnt := effective_count(m);
-        sl := b.cursor_line; sc := b.cursor_col;
+        sl := caret.line; sc := caret.col;
         found := false;
         for _ in 0 .. cnt {
-            fc, ok := buffer_find_char_on_line(b, ch, fwd, till);
+            fc, ok := buffer_find_char_on_line(b, caret, ch, fwd, till);
             if ok {
-                b.cursor_col = fc;
+                caret.col = fc;
                 found = true;
             }
         }
         if found {
-            vim_finish_motion_with_op(m, b, sl, sc, false, fwd, tab_size, &res);
+            vim_finish_motion_with_op(m, b, caret, sl, sc, false, fwd, tab_size, &res);
         } else {
             motion_clear_pending(m);
         }
@@ -722,19 +722,19 @@ vim_handle_char :: (
     if m.pending_prefix == .TextObjIn || m.pending_prefix == .TextObjOut {
         around := m.pending_prefix == .TextObjOut;
         m.pending_prefix = .None;
-        sl, sc, el, ec, ok := resolve_text_object(b, ch, around);
+        sl, sc, el, ec, ok := resolve_text_object(b, caret, ch, around);
         if ok {
             if m.pending_op != .None {
                 op := m.pending_op;
                 motion_clear_pending(m);
-                vim_apply_op_range(m, b, op, sl, sc, el, ec, false, tab_size, &res);
+                vim_apply_op_range(m, b, caret, op, sl, sc, el, ec, false, tab_size, &res);
             } elseif m.mode == .Visual || m.mode == .VisualLine {
                 m.mode = .Visual;
-                b.has_sel         = true;
-                b.sel_anchor_line = sl;
-                b.sel_anchor_col  = sc;
-                b.cursor_line     = el;
-                b.cursor_col      = (ec - 1) if ec > 0 else 0;
+                caret.has_sel         = true;
+                caret.sel_anchor_line = sl;
+                caret.sel_anchor_col  = sc;
+                caret.line     = el;
+                caret.col      = (ec - 1) if ec > 0 else 0;
                 motion_clear_pending(m);
             }
         } else {
@@ -746,22 +746,22 @@ vim_handle_char :: (
     if m.pending_prefix == .G {
         m.pending_prefix = .None;
         cnt := effective_count(m);
-        sl := b.cursor_line; sc := b.cursor_col;
+        sl := caret.line; sc := caret.col;
         if ch == 'g' {
             target := (m.count - 1) if m.count > 0 else 0;
-            b.cursor_line = target;
-            buffer_clamp_cursor(b);
-            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
-            vim_finish_motion_with_op(m, b, sl, sc, true, false, tab_size, &res);
+            caret.line = target;
+            buffer_clamp_cursor(b, caret);
+            caret.col = buffer_line_first_non_ws(b, caret.line);
+            vim_finish_motion_with_op(m, b, caret, sl, sc, true, false, tab_size, &res);
         } elseif ch == 'd' {
             motion_clear_pending(m);
             res.req_definition = true;
         } elseif ch == 'e' {
-            for _ in 0 .. cnt do buffer_move_word_prev_end(b, false);
-            vim_finish_motion_with_op(m, b, sl, sc, false, true, tab_size, &res);
+            for _ in 0 .. cnt do buffer_move_word_prev_end(b, caret, false);
+            vim_finish_motion_with_op(m, b, caret, sl, sc, false, true, tab_size, &res);
         } elseif ch == 'E' {
-            for _ in 0 .. cnt do buffer_move_word_prev_end(b, true);
-            vim_finish_motion_with_op(m, b, sl, sc, false, true, tab_size, &res);
+            for _ in 0 .. cnt do buffer_move_word_prev_end(b, caret, true);
+            vim_finish_motion_with_op(m, b, caret, sl, sc, false, true, tab_size, &res);
         } else {
             motion_clear_pending(m);
         }
@@ -795,19 +795,19 @@ vim_handle_char :: (
             op  := m.pending_op;
             cnt := effective_count(m);
             motion_clear_pending(m);
-            sl := b.cursor_line;
+            sl := caret.line;
             el := sl + cnt - 1;
             if el >= b.lines.count do el = b.lines.count - 1;
-            vim_apply_op_range(m, b, op, sl, 0, el, b.lines[el].count, true, tab_size, &res);
+            vim_apply_op_range(m, b, caret, op, sl, 0, el, b.lines[el].count, true, tab_size, &res);
             return res;
         }
 
         // Motion following operator (e.g. `dw`, `c$`, `y%`, `3dj`)
         cnt := effective_count(m);
-        sl := b.cursor_line; sc := b.cursor_col;
-        moved, linewise, inclusive := vim_execute_motion(m, b, ch, cnt, m.pending_op);
+        sl := caret.line; sc := caret.col;
+        moved, linewise, inclusive := vim_execute_motion(m, b, caret, ch, cnt, m.pending_op);
         if moved {
-            vim_finish_motion_with_op(m, b, sl, sc, linewise, inclusive, tab_size, &res);
+            vim_finish_motion_with_op(m, b, caret, sl, sc, linewise, inclusive, tab_size, &res);
         } else {
             motion_clear_pending(m);
         }
@@ -820,18 +820,18 @@ vim_handle_char :: (
         if ch == 'a' { m.pending_prefix = .TextObjOut; return res; }
         if ch == 'o' {
             // Swap anchor and cursor
-            tl := b.sel_anchor_line; tc := b.sel_anchor_col;
-            b.sel_anchor_line = b.cursor_line;
-            b.sel_anchor_col  = b.cursor_col;
-            b.cursor_line     = tl;
-            b.cursor_col      = tc;
+            tl := caret.sel_anchor_line; tc := caret.sel_anchor_col;
+            caret.sel_anchor_line = caret.line;
+            caret.sel_anchor_col  = caret.col;
+            caret.line     = tl;
+            caret.col      = tc;
             res.scroll_cursor = true;
             return res;
         }
         if ch == 'v' {
             if m.mode == .Visual {
                 m.mode = .Normal;
-                buffer_clear_selection(b);
+                buffer_clear_selection(b, caret);
             } else {
                 m.mode = .Visual;
             }
@@ -840,33 +840,33 @@ vim_handle_char :: (
         if ch == 'V' {
             if m.mode == .VisualLine {
                 m.mode = .Normal;
-                buffer_clear_selection(b);
+                buffer_clear_selection(b, caret);
             } else {
                 m.mode = .VisualLine;
             }
             return res;
         }
         if ch == 'd' || ch == 'x' || ch == 'c' || ch == 'y' || ch == '>' || ch == '<' || ch == '~' || ch == 'J' {
-            sl, sc, el, ec, lw, act := motion_get_visual_bounds(m, b);
+            sl, sc, el, ec, lw, act := motion_get_visual_bounds(m, b, caret);
             motion_clear_pending(m);
             m.mode = .Normal;
-            b.has_sel = false;
+            caret.has_sel = false;
             if act {
                 if ch == 'd' || ch == 'x' {
-                    vim_apply_op_range(m, b, .Delete, sl, sc, el, ec, lw, tab_size, &res);
+                    vim_apply_op_range(m, b, caret, .Delete, sl, sc, el, ec, lw, tab_size, &res);
                 } elseif ch == 'c' {
-                    vim_apply_op_range(m, b, .Change, sl, sc, el, ec, lw, tab_size, &res);
+                    vim_apply_op_range(m, b, caret, .Change, sl, sc, el, ec, lw, tab_size, &res);
                 } elseif ch == 'y' {
-                    vim_apply_op_range(m, b, .Yank, sl, sc, el, ec, lw, tab_size, &res);
+                    vim_apply_op_range(m, b, caret, .Yank, sl, sc, el, ec, lw, tab_size, &res);
                 } elseif ch == '>' {
-                    vim_apply_op_range(m, b, .Indent, sl, sc, el, ec, true, tab_size, &res);
+                    vim_apply_op_range(m, b, caret, .Indent, sl, sc, el, ec, true, tab_size, &res);
                 } elseif ch == '<' {
-                    vim_apply_op_range(m, b, .Dedent, sl, sc, el, ec, true, tab_size, &res);
+                    vim_apply_op_range(m, b, caret, .Dedent, sl, sc, el, ec, true, tab_size, &res);
                 } elseif ch == '~' {
-                    buffer_change_case_range(b, sl, sc, el, ec, 0);
+                    buffer_change_case_range(b, caret, sl, sc, el, ec, 0);
                     res.buffer_modified = true;
                 } elseif ch == 'J' {
-                    buffer_join_lines(b, sl, el);
+                    buffer_join_lines(b, caret, sl, el);
                     res.buffer_modified = true;
                 }
             }
@@ -897,7 +897,7 @@ vim_handle_char :: (
     if ch == '<' { m.pending_op = .Dedent; return res; }
 
     // Pure motions
-    moved, _lw, _inc := vim_execute_motion(m, b, ch, cnt, .None);
+    moved, _lw, _inc := vim_execute_motion(m, b, caret, ch, cnt, .None);
     if moved {
         motion_clear_pending(m);
         res.scroll_cursor = true;
@@ -912,112 +912,112 @@ vim_handle_char :: (
         }
         case 'v' {
             m.mode            = .Visual;
-            b.has_sel         = true;
-            b.sel_anchor_line = b.cursor_line;
-            b.sel_anchor_col  = b.cursor_col;
+            caret.has_sel         = true;
+            caret.sel_anchor_line = caret.line;
+            caret.sel_anchor_col  = caret.col;
         }
         case 'V' {
             m.mode            = .VisualLine;
-            b.has_sel         = true;
-            b.sel_anchor_line = b.cursor_line;
-            b.sel_anchor_col  = 0;
+            caret.has_sel         = true;
+            caret.sel_anchor_line = caret.line;
+            caret.sel_anchor_col  = 0;
         }
         case 'i' {
-            buffer_push_undo(b);
+            buffer_push_undo(b, caret);
             m.mode = .Insert;
         }
         case 'I' {
-            buffer_push_undo(b);
-            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            buffer_push_undo(b, caret);
+            caret.col = buffer_line_first_non_ws(b, caret.line);
             m.mode = .Insert;
         }
         case 'a' {
-            buffer_push_undo(b);
-            if b.cursor_col < b.lines[b.cursor_line].count do b.cursor_col += 1;
+            buffer_push_undo(b, caret);
+            if caret.col < b.lines[caret.line].count do caret.col += 1;
             m.mode = .Insert;
         }
         case 'A' {
-            buffer_push_undo(b);
-            b.cursor_col = b.lines[b.cursor_line].count;
+            buffer_push_undo(b, caret);
+            caret.col = b.lines[caret.line].count;
             m.mode = .Insert;
         }
         case 'o' {
-            buffer_open_line_below(b, auto_indent);
+            buffer_open_line_below(b, caret, auto_indent);
             m.mode = .Insert;
             res.buffer_modified = true;
             res.scroll_cursor   = true;
         }
         case 'O' {
-            buffer_open_line_above(b, auto_indent);
+            buffer_open_line_above(b, caret, auto_indent);
             m.mode = .Insert;
             res.buffer_modified = true;
             res.scroll_cursor   = true;
         }
         case 'x' {
-            ln_len := b.lines[b.cursor_line].count;
-            if b.cursor_col < ln_len {
-                ec := b.cursor_col + cnt;
+            ln_len := b.lines[caret.line].count;
+            if caret.col < ln_len {
+                ec := caret.col + cnt;
                 if ec > ln_len do ec = ln_len;
-                vim_apply_op_range(m, b, .Delete, b.cursor_line, b.cursor_col, b.cursor_line, ec, false, tab_size, &res);
+                vim_apply_op_range(m, b, caret, .Delete, caret.line, caret.col, caret.line, ec, false, tab_size, &res);
             }
         }
         case 'X' {
-            if b.cursor_col > 0 {
-                sc := b.cursor_col - cnt;
+            if caret.col > 0 {
+                sc := caret.col - cnt;
                 if sc < 0 do sc = 0;
-                vim_apply_op_range(m, b, .Delete, b.cursor_line, sc, b.cursor_line, b.cursor_col, false, tab_size, &res);
+                vim_apply_op_range(m, b, caret, .Delete, caret.line, sc, caret.line, caret.col, false, tab_size, &res);
             }
         }
         case 's' {
-            ln_len := b.lines[b.cursor_line].count;
-            ec := b.cursor_col + cnt;
+            ln_len := b.lines[caret.line].count;
+            ec := caret.col + cnt;
             if ec > ln_len do ec = ln_len;
-            if b.cursor_col < ec {
-                vim_apply_op_range(m, b, .Change, b.cursor_line, b.cursor_col, b.cursor_line, ec, false, tab_size, &res);
+            if caret.col < ec {
+                vim_apply_op_range(m, b, caret, .Change, caret.line, caret.col, caret.line, ec, false, tab_size, &res);
             } else {
-                buffer_push_undo(b);
+                buffer_push_undo(b, caret);
                 m.mode = .Insert;
             }
         }
         case 'S' {
-            el := b.cursor_line + cnt - 1;
+            el := caret.line + cnt - 1;
             if el >= b.lines.count do el = b.lines.count - 1;
-            vim_apply_op_range(m, b, .Change, b.cursor_line, 0, el, b.lines[el].count, true, tab_size, &res);
+            vim_apply_op_range(m, b, caret, .Change, caret.line, 0, el, b.lines[el].count, true, tab_size, &res);
         }
         case 'D' {
-            ln_len := b.lines[b.cursor_line].count;
-            if b.cursor_col < ln_len {
-                vim_apply_op_range(m, b, .Delete, b.cursor_line, b.cursor_col, b.cursor_line, ln_len, false, tab_size, &res);
+            ln_len := b.lines[caret.line].count;
+            if caret.col < ln_len {
+                vim_apply_op_range(m, b, caret, .Delete, caret.line, caret.col, caret.line, ln_len, false, tab_size, &res);
             }
         }
         case 'C' {
-            ln_len := b.lines[b.cursor_line].count;
-            if b.cursor_col < ln_len {
-                vim_apply_op_range(m, b, .Change, b.cursor_line, b.cursor_col, b.cursor_line, ln_len, false, tab_size, &res);
+            ln_len := b.lines[caret.line].count;
+            if caret.col < ln_len {
+                vim_apply_op_range(m, b, caret, .Change, caret.line, caret.col, caret.line, ln_len, false, tab_size, &res);
             } else {
-                buffer_push_undo(b);
+                buffer_push_undo(b, caret);
                 m.mode = .Insert;
             }
         }
         case 'Y' {
-            el := b.cursor_line + cnt - 1;
+            el := caret.line + cnt - 1;
             if el >= b.lines.count do el = b.lines.count - 1;
-            vim_apply_op_range(m, b, .Yank, b.cursor_line, 0, el, b.lines[el].count, true, tab_size, &res);
+            vim_apply_op_range(m, b, caret, .Yank, caret.line, 0, el, b.lines[el].count, true, tab_size, &res);
         }
         case 'J' {
-            el := b.cursor_line + cnt;
+            el := caret.line + cnt;
             if el >= b.lines.count do el = b.lines.count - 1;
-            buffer_join_lines(b, b.cursor_line, el);
+            buffer_join_lines(b, caret, caret.line, el);
             res.buffer_modified = true;
         }
         case '~' {
-            ln_len := b.lines[b.cursor_line].count;
-            if b.cursor_col < ln_len {
-                ec := b.cursor_col + cnt;
+            ln_len := b.lines[caret.line].count;
+            if caret.col < ln_len {
+                ec := caret.col + cnt;
                 if ec > ln_len do ec = ln_len;
-                buffer_change_case_range(b, b.cursor_line, b.cursor_col, b.cursor_line, ec, 0);
-                b.cursor_col = ec;
-                vim_clamp_normal_cursor(b);
+                buffer_change_case_range(b, caret, caret.line, caret.col, caret.line, ec, 0);
+                caret.col = ec;
+                vim_clamp_normal_cursor(b, caret);
                 res.buffer_modified = true;
             }
         }
@@ -1028,28 +1028,28 @@ vim_handle_char :: (
                 is_lw := (txt[txt.count - 1] == '\n') || (clip_text.count == 0 && m.register_lines);
                 for _ in 0 .. cnt {
                     if is_lw {
-                        buffer_paste_linewise(b, txt, above);
+                        buffer_paste_linewise(b, caret, txt, above);
                     } else {
-                        if !above && b.cursor_col < b.lines[b.cursor_line].count {
-                            b.cursor_col += 1;
+                        if !above && caret.col < b.lines[caret.line].count {
+                            caret.col += 1;
                         }
-                        buffer_insert_text(b, txt);
-                        if b.cursor_col > 0 do b.cursor_col -= 1;
+                        buffer_insert_text(b, caret, txt);
+                        if caret.col > 0 do caret.col -= 1;
                     }
                 }
-                vim_clamp_normal_cursor(b);
+                vim_clamp_normal_cursor(b, caret);
                 res.buffer_modified = true;
                 res.scroll_cursor   = true;
             }
         }
         case 'u' {
             for _ in 0 .. cnt {
-                if buffer_undo(b) {
+                if buffer_undo(b, caret) {
                     res.buffer_modified = true;
                     res.scroll_cursor   = true;
                 }
             }
-            vim_clamp_normal_cursor(b);
+            vim_clamp_normal_cursor(b, caret);
         }
         case _ {
             res.consumed = false;
@@ -1063,23 +1063,23 @@ vim_handle_char :: (
 // =============================================================================
 
 #local
-helix_prepare_move :: (m: &MotionState, b: &TextBuffer, select_motion: bool) {
+helix_prepare_move :: (m: &MotionState, b: &TextBuffer, caret: &Caret, select_motion: bool) {
     m.helix_line_sel = false;
     if m.mode == .Select {
-        buffer_start_selection(b);
+        buffer_start_selection(b, caret);
     } elseif select_motion {
         // Helix word/find motions start a fresh selection from current cursor
-        b.has_sel         = true;
-        b.sel_anchor_line = b.cursor_line;
-        b.sel_anchor_col  = b.cursor_col;
+        caret.has_sel         = true;
+        caret.sel_anchor_line = caret.line;
+        caret.sel_anchor_col  = caret.col;
     } else {
-        buffer_clear_selection(b);
+        buffer_clear_selection(b, caret);
     }
 }
 
 #local
-helix_apply_delete :: (m: &MotionState, b: &TextBuffer, yank: bool, enter_insert: bool, res: &MotionAction) {
-    sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+helix_apply_delete :: (m: &MotionState, b: &TextBuffer, caret: &Caret, yank: bool, enter_insert: bool, res: &MotionAction) {
+    sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
     is_lw := m.helix_line_sel;
     m.helix_line_sel = false;
 
@@ -1088,7 +1088,7 @@ helix_apply_delete :: (m: &MotionState, b: &TextBuffer, yank: bool, enter_insert
             txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
             if yank { set_register(m, txt, true); res.yank_to_clip = true; }
             if enter_insert {
-                buffer_push_undo(b);
+                buffer_push_undo(b, caret);
                 indent := buffer_line_first_non_ws(b, sl);
                 if el > sl {
                     for _ in 0 .. (el - sl) {
@@ -1097,31 +1097,31 @@ helix_apply_delete :: (m: &MotionState, b: &TextBuffer, yank: bool, enter_insert
                     }
                 }
                 b.lines[sl].count = indent;
-                b.cursor_line = sl;
-                b.cursor_col  = indent;
-                b.has_sel     = false;
+                caret.line = sl;
+                caret.col  = indent;
+                caret.has_sel     = false;
                 b.dirty       = true;
                 b.version    += 1;
             } else {
-                buffer_delete_lines_range(b, sl, el, true);
+                buffer_delete_lines_range(b, caret, sl, el, true);
             }
         } else {
             txt := buffer_get_range_text(b, sl, sc, el, ec, context.temp_allocator);
             if yank { set_register(m, txt, false); res.yank_to_clip = true; }
-            buffer_delete_range(b, sl, sc, el, ec, true);
+            buffer_delete_range(b, caret, sl, sc, el, ec, true);
         }
         res.buffer_modified = true;
         res.scroll_cursor   = true;
     } else {
         // No selection: delete char under cursor
-        ln_len := b.lines[b.cursor_line].count;
-        if b.cursor_col < ln_len {
-            txt := buffer_get_range_text(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, context.temp_allocator);
+        ln_len := b.lines[caret.line].count;
+        if caret.col < ln_len {
+            txt := buffer_get_range_text(b, caret.line, caret.col, caret.line, caret.col + 1, context.temp_allocator);
             if yank { set_register(m, txt, false); res.yank_to_clip = true; }
-            buffer_delete_range(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, true);
+            buffer_delete_range(b, caret, caret.line, caret.col, caret.line, caret.col + 1, true);
             res.buffer_modified = true;
         } elseif enter_insert {
-            buffer_push_undo(b);
+            buffer_push_undo(b, caret);
         }
     }
 
@@ -1130,7 +1130,7 @@ helix_apply_delete :: (m: &MotionState, b: &TextBuffer, yank: bool, enter_insert
 
 #local
 helix_handle_char :: (
-    m: &MotionState, b: &TextBuffer,
+    m: &MotionState, b: &TextBuffer, caret: &Caret,
     ch: u8, clip_text: str,
     tab_size: i32, auto_indent: bool
 ) -> MotionAction {
@@ -1141,12 +1141,12 @@ helix_handle_char :: (
     if m.pending_prefix == .Replace {
         m.pending_prefix = .None;
         motion_clear_pending(m);
-        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+        sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
         if act {
-            buffer_replace_range_with_char(b, sl, sc, el, ec, ch);
+            buffer_replace_range_with_char(b, caret, sl, sc, el, ec, ch);
             res.buffer_modified = true;
-        } elseif b.cursor_col < b.lines[b.cursor_line].count {
-            buffer_replace_char(b, ch);
+        } elseif caret.col < b.lines[caret.line].count {
+            buffer_replace_char(b, caret, ch);
             res.buffer_modified = true;
         }
         return res;
@@ -1162,20 +1162,20 @@ helix_handle_char :: (
         m.last_find_fwd  = fwd;
         m.last_find_till = till;
 
-        helix_prepare_move(m, b, true);
+        helix_prepare_move(m, b, caret, true);
         found := false;
         for _ in 0 .. cnt {
-            fc, ok := buffer_find_char_on_line(b, ch, fwd, till);
+            fc, ok := buffer_find_char_on_line(b, caret, ch, fwd, till);
             if ok {
-                b.cursor_col = fc;
+                caret.col = fc;
                 found = true;
             }
         }
-        if found && fwd && b.cursor_col < b.lines[b.cursor_line].count {
-            b.cursor_col += 1; // Include matched char in half-open selection
+        if found && fwd && caret.col < b.lines[caret.line].count {
+            caret.col += 1; // Include matched char in half-open selection
         }
         if !found && m.mode != .Select {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
         }
         res.scroll_cursor = true;
         return res;
@@ -1188,29 +1188,29 @@ helix_handle_char :: (
             res.req_definition = true;
             return res;
         }
-        helix_prepare_move(m, b, false);
+        helix_prepare_move(m, b, caret, false);
         switch ch {
             case 'g' {
-                b.cursor_line = (cnt - 1) if cnt > 1 else 0;
-                buffer_clamp_cursor(b);
-                b.cursor_col = 0;
+                caret.line = (cnt - 1) if cnt > 1 else 0;
+                buffer_clamp_cursor(b, caret);
+                caret.col = 0;
                 res.scroll_cursor = true;
             }
             case 'e' {
-                b.cursor_line = b.lines.count - 1;
-                b.cursor_col  = 0;
+                caret.line = b.lines.count - 1;
+                caret.col  = 0;
                 res.scroll_cursor = true;
             }
             case 'h' {
-                b.cursor_col = 0;
+                caret.col = 0;
                 res.scroll_cursor = true;
             }
             case 'l' {
-                b.cursor_col = b.lines[b.cursor_line].count;
+                caret.col = b.lines[caret.line].count;
                 res.scroll_cursor = true;
             }
             case 's' {
-                b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+                caret.col = buffer_line_first_non_ws(b, caret.line);
                 res.scroll_cursor = true;
             }
             case _ {}
@@ -1221,11 +1221,11 @@ helix_handle_char :: (
     if m.pending_prefix == .HelixMatch {
         if ch == 'm' {
             motion_clear_pending(m);
-            ml, mc, ok := buffer_find_matching_bracket(b);
+            ml, mc, ok := buffer_find_matching_bracket(b, caret);
             if ok {
-                helix_prepare_move(m, b, false);
-                b.cursor_line = ml;
-                b.cursor_col  = mc;
+                helix_prepare_move(m, b, caret, false);
+                caret.line = ml;
+                caret.col  = mc;
                 res.scroll_cursor = true;
             }
             return res;
@@ -1245,13 +1245,13 @@ helix_handle_char :: (
     if m.pending_prefix == .TextObjIn || m.pending_prefix == .TextObjOut {
         around := m.pending_prefix == .TextObjOut;
         motion_clear_pending(m);
-        sl, sc, el, ec, ok := resolve_text_object(b, ch, around);
+        sl, sc, el, ec, ok := resolve_text_object(b, caret, ch, around);
         if ok {
-            b.has_sel         = true;
-            b.sel_anchor_line = sl;
-            b.sel_anchor_col  = sc;
-            b.cursor_line     = el;
-            b.cursor_col      = ec;
+            caret.has_sel         = true;
+            caret.sel_anchor_line = sl;
+            caret.sel_anchor_col  = sc;
+            caret.line     = el;
+            caret.col      = ec;
             m.helix_line_sel  = false;
             res.scroll_cursor = true;
         }
@@ -1281,89 +1281,89 @@ helix_handle_char :: (
     switch ch {
         // Basic directional movement
         case 'h' {
-            helix_prepare_move(m, b, false);
-            b.cursor_col -= cnt;
-            buffer_clamp_cursor(b);
+            helix_prepare_move(m, b, caret, false);
+            caret.col -= cnt;
+            buffer_clamp_cursor(b, caret);
             res.scroll_cursor = true;
         }
         case 'l' {
-            helix_prepare_move(m, b, false);
-            b.cursor_col += cnt;
-            buffer_clamp_cursor(b);
+            helix_prepare_move(m, b, caret, false);
+            caret.col += cnt;
+            buffer_clamp_cursor(b, caret);
             res.scroll_cursor = true;
         }
         case 'j' {
-            helix_prepare_move(m, b, false);
-            b.cursor_line += cnt;
-            buffer_clamp_cursor(b);
+            helix_prepare_move(m, b, caret, false);
+            caret.line += cnt;
+            buffer_clamp_cursor(b, caret);
             res.scroll_cursor = true;
         }
         case 'k' {
-            helix_prepare_move(m, b, false);
-            b.cursor_line -= cnt;
-            buffer_clamp_cursor(b);
+            helix_prepare_move(m, b, caret, false);
+            caret.line -= cnt;
+            buffer_clamp_cursor(b, caret);
             res.scroll_cursor = true;
         }
 
         // Selection-first word motions
         case 'w', 'W' {
             big := ch == 'W';
-            helix_prepare_move(m, b, true);
-            for _ in 0 .. cnt do buffer_move_word_forward(b, big);
+            helix_prepare_move(m, b, caret, true);
+            for _ in 0 .. cnt do buffer_move_word_forward(b, caret, big);
             res.scroll_cursor = true;
         }
         case 'b', 'B' {
             big := ch == 'B';
-            helix_prepare_move(m, b, true);
-            for _ in 0 .. cnt do buffer_move_word_backward(b, big);
+            helix_prepare_move(m, b, caret, true);
+            for _ in 0 .. cnt do buffer_move_word_backward(b, caret, big);
             res.scroll_cursor = true;
         }
         case 'e', 'E' {
             big := ch == 'E';
-            helix_prepare_move(m, b, true);
-            for _ in 0 .. cnt do buffer_move_word_end(b, big);
-            if b.cursor_col < b.lines[b.cursor_line].count do b.cursor_col += 1;
+            helix_prepare_move(m, b, caret, true);
+            for _ in 0 .. cnt do buffer_move_word_end(b, caret, big);
+            if caret.col < b.lines[caret.line].count do caret.col += 1;
             res.scroll_cursor = true;
         }
 
         // Line selection (`x` selects line & extends down on repeat; `X` extends to line bounds)
         case 'x' {
-            if !b.has_sel || !m.helix_line_sel {
-                b.has_sel         = true;
-                b.sel_anchor_line = b.cursor_line;
-                b.sel_anchor_col  = 0;
-                end_l := b.cursor_line + cnt - 1;
+            if !caret.has_sel || !m.helix_line_sel {
+                caret.has_sel         = true;
+                caret.sel_anchor_line = caret.line;
+                caret.sel_anchor_col  = 0;
+                end_l := caret.line + cnt - 1;
                 if end_l >= b.lines.count do end_l = b.lines.count - 1;
-                b.cursor_line     = end_l;
-                b.cursor_col      = b.lines[end_l].count;
+                caret.line     = end_l;
+                caret.col      = b.lines[end_l].count;
                 m.helix_line_sel  = true;
             } else {
-                end_l := b.cursor_line + cnt;
+                end_l := caret.line + cnt;
                 if end_l >= b.lines.count do end_l = b.lines.count - 1;
-                b.cursor_line = end_l;
-                b.cursor_col  = b.lines[end_l].count;
+                caret.line = end_l;
+                caret.col  = b.lines[end_l].count;
             }
             res.scroll_cursor = true;
         }
         case 'X' {
-            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-            if !act { sl = b.cursor_line; el = b.cursor_line; }
-            b.has_sel         = true;
-            b.sel_anchor_line = sl;
-            b.sel_anchor_col  = 0;
-            b.cursor_line     = el;
-            b.cursor_col      = b.lines[el].count;
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+            if !act { sl = caret.line; el = caret.line; }
+            caret.has_sel         = true;
+            caret.sel_anchor_line = sl;
+            caret.sel_anchor_col  = 0;
+            caret.line     = el;
+            caret.col      = b.lines[el].count;
             m.helix_line_sel  = true;
             res.scroll_cursor = true;
         }
 
         // Select all (`%`), collapse (`;`), toggle Select/extend (`v`), goto line (`G`)
         case '%' {
-            buffer_select_all(b);
+            buffer_select_all(b, caret);
             m.helix_line_sel = false;
         }
         case ';' {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
         }
         case 'v' {
@@ -1371,30 +1371,30 @@ helix_handle_char :: (
                 m.mode = .Normal;
             } else {
                 m.mode = .Select;
-                buffer_start_selection(b);
+                buffer_start_selection(b, caret);
             }
         }
         case 'G' {
-            helix_prepare_move(m, b, false);
+            helix_prepare_move(m, b, caret, false);
             if has_cnt {
-                b.cursor_line = cnt - 1;
+                caret.line = cnt - 1;
             } else {
-                b.cursor_line = b.lines.count - 1;
+                caret.line = b.lines.count - 1;
             }
-            buffer_clamp_cursor(b);
-            b.cursor_col = 0;
+            buffer_clamp_cursor(b, caret);
+            caret.col = 0;
             res.scroll_cursor = true;
         }
 
         // Actions on selection
         case 'd' {
-            helix_apply_delete(m, b, true, false, &res);
+            helix_apply_delete(m, b, caret, true, false, &res);
         }
         case 'c' {
-            helix_apply_delete(m, b, true, true, &res);
+            helix_apply_delete(m, b, caret, true, true, &res);
         }
         case 'y' {
-            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
             if act {
                 if m.helix_line_sel {
                     txt := buffer_yank_lines_range(b, sl, el, context.temp_allocator);
@@ -1404,9 +1404,9 @@ helix_handle_char :: (
                     set_register(m, txt, false);
                 }
             } else {
-                ln_len := b.lines[b.cursor_line].count;
-                if b.cursor_col < ln_len {
-                    txt := buffer_get_range_text(b, b.cursor_line, b.cursor_col, b.cursor_line, b.cursor_col + 1, context.temp_allocator);
+                ln_len := b.lines[caret.line].count;
+                if caret.col < ln_len {
+                    txt := buffer_get_range_text(b, caret.line, caret.col, caret.line, caret.col + 1, context.temp_allocator);
                     set_register(m, txt, false);
                 }
             }
@@ -1418,23 +1418,23 @@ helix_handle_char :: (
             txt := clip_text if clip_text.count > 0 else m.register_text;
             if txt.count > 0 {
                 is_lw := (txt[txt.count - 1] == '\n') || (clip_text.count == 0 && m.register_lines);
-                sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
-                buffer_clear_selection(b);
+                sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
+                buffer_clear_selection(b, caret);
                 m.helix_line_sel = false;
                 if is_lw {
-                    b.cursor_line = sl if above else el;
-                    for _ in 0 .. cnt do buffer_paste_linewise(b, txt, above);
+                    caret.line = sl if above else el;
+                    for _ in 0 .. cnt do buffer_paste_linewise(b, caret, txt, above);
                 } else {
                     if act {
                         if above {
-                            b.cursor_line = sl; b.cursor_col = sc;
+                            caret.line = sl; caret.col = sc;
                         } else {
-                            b.cursor_line = el; b.cursor_col = ec;
+                            caret.line = el; caret.col = ec;
                         }
-                    } elseif !above && b.cursor_col < b.lines[b.cursor_line].count {
-                        b.cursor_col += 1;
+                    } elseif !above && caret.col < b.lines[caret.line].count {
+                        caret.col += 1;
                     }
-                    for _ in 0 .. cnt do buffer_insert_text(b, txt);
+                    for _ in 0 .. cnt do buffer_insert_text(b, caret, txt);
                 }
                 m.mode = .Normal;
                 res.buffer_modified = true;
@@ -1442,82 +1442,82 @@ helix_handle_char :: (
             }
         }
         case '>' {
-            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-            if !act { sl = b.cursor_line; el = b.cursor_line; }
-            for _ in 0 .. cnt do buffer_indent_lines(b, sl, el, tab_size);
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+            if !act { sl = caret.line; el = caret.line; }
+            for _ in 0 .. cnt do buffer_indent_lines(b, caret, sl, el, tab_size);
             res.buffer_modified = true;
         }
         case '<' {
-            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-            if !act { sl = b.cursor_line; el = b.cursor_line; }
-            for _ in 0 .. cnt do buffer_dedent_lines(b, sl, el, tab_size);
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+            if !act { sl = caret.line; el = caret.line; }
+            for _ in 0 .. cnt do buffer_dedent_lines(b, caret, sl, el, tab_size);
             res.buffer_modified = true;
         }
         case 'J' {
-            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-            if !act { sl = b.cursor_line; el = b.cursor_line; }
-            buffer_join_lines(b, sl, el);
+            sl, _sc, el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+            if !act { sl = caret.line; el = caret.line; }
+            buffer_join_lines(b, caret, sl, el);
             m.helix_line_sel = false;
             res.buffer_modified = true;
         }
         case '~', '`' {
-            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b);
+            sl, sc, el, ec, _, act := motion_get_visual_bounds(m, b, caret);
             if !act {
-                sl = b.cursor_line; sc = b.cursor_col;
-                el = b.cursor_line; ec = b.cursor_col + 1;
+                sl = caret.line; sc = caret.col;
+                el = caret.line; ec = caret.col + 1;
             }
             mode := 0 if ch == '~' else 1;
-            buffer_change_case_range(b, sl, sc, el, ec, mode);
+            buffer_change_case_range(b, caret, sl, sc, el, ec, mode);
             res.buffer_modified = true;
         }
 
         // Insert entry
         case 'i' {
-            sl, sc, _el, _ec, _lw, act := motion_get_visual_bounds(m, b);
-            if act { b.cursor_line = sl; b.cursor_col = sc; }
-            buffer_clear_selection(b);
+            sl, sc, _el, _ec, _lw, act := motion_get_visual_bounds(m, b, caret);
+            if act { caret.line = sl; caret.col = sc; }
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_push_undo(b);
+            buffer_push_undo(b, caret);
             m.mode = .Insert;
         }
         case 'a' {
-            _sl, _sc, el, ec, _lw, act := motion_get_visual_bounds(m, b);
+            _sl, _sc, el, ec, _lw, act := motion_get_visual_bounds(m, b, caret);
             if act {
-                b.cursor_line = el; b.cursor_col = ec;
-            } elseif b.cursor_col < b.lines[b.cursor_line].count {
-                b.cursor_col += 1;
+                caret.line = el; caret.col = ec;
+            } elseif caret.col < b.lines[caret.line].count {
+                caret.col += 1;
             }
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_push_undo(b);
+            buffer_push_undo(b, caret);
             m.mode = .Insert;
         }
         case 'I' {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_push_undo(b);
-            b.cursor_col = buffer_line_first_non_ws(b, b.cursor_line);
+            buffer_push_undo(b, caret);
+            caret.col = buffer_line_first_non_ws(b, caret.line);
             m.mode = .Insert;
         }
         case 'A' {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_push_undo(b);
-            b.cursor_col = b.lines[b.cursor_line].count;
+            buffer_push_undo(b, caret);
+            caret.col = b.lines[caret.line].count;
             m.mode = .Insert;
         }
         case 'o' {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_open_line_below(b, auto_indent);
+            buffer_open_line_below(b, caret, auto_indent);
             m.mode = .Insert;
             res.buffer_modified = true;
             res.scroll_cursor   = true;
         }
         case 'O' {
-            buffer_clear_selection(b);
+            buffer_clear_selection(b, caret);
             m.helix_line_sel = false;
-            buffer_open_line_above(b, auto_indent);
+            buffer_open_line_above(b, caret, auto_indent);
             m.mode = .Insert;
             res.buffer_modified = true;
             res.scroll_cursor   = true;
@@ -1526,7 +1526,7 @@ helix_handle_char :: (
         // Undo / Redo (`u` / `U`) & LSP Hover (`K`)
         case 'u' {
             for _ in 0 .. cnt {
-                if buffer_undo(b) {
+                if buffer_undo(b, caret) {
                     res.buffer_modified = true;
                     res.scroll_cursor   = true;
                 }
@@ -1535,7 +1535,7 @@ helix_handle_char :: (
         }
         case 'U' {
             for _ in 0 .. cnt {
-                if buffer_redo(b) {
+                if buffer_redo(b, caret) {
                     res.buffer_modified = true;
                     res.scroll_cursor   = true;
                 }

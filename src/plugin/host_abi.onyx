@@ -29,9 +29,11 @@ HostContext :: struct {
     pending_spawn:     str; // Queued plugin ID to spawn outside dispatch
     pending_cmd_id:    str;
     file_opened_dirty: bool;
+    edited_view:       u32;  // view edited through the ABI this frame; main broadcasts it
     redraw_requested:  bool; // host_request_redraw(); consumed by the frame loop
     raw_key_window:    u32;  // pane that asked to own the keyboard
     raw_key_term:      u32;  // terminal session handle bound to that pane
+    editor_key_window: u32;  // pane that asked to own the keyboard for an editor view
 }
 
 g_host_ctx: HostContext;
@@ -110,7 +112,7 @@ ensure_parent_dirs :: (fp: str) -> bool {
 
 #local
 apply_editor_rename :: (old_rel, new_rel: str) {
-    b := &g_host_ctx.ed.buf;
+    b := g_host_ctx.ed.buf;
     mapped := remap_rel(b.path, old_rel, new_rel);
     if mapped.count > 0 {
         if b.path.data != null && b.path.count > 0 do str.free(b.path);
@@ -170,9 +172,38 @@ resolve_storage_path :: (handle: u32, key: str, create_dirs: bool) -> ? str {
     return core.tprintf("{}/{}", pdir, safe_key);
 }
 
+// Ask the registered editor plugin to show `path`. False when no opener is loaded
+// or the export is missing, so the caller binds the active primary view itself.
+editor_try_opener :: (path: str, line, col: i32) -> bool {
+    if editor.g_opener == 0 || path.count == 0 do return false;
+    id := editor.doc_open(path);
+    if id == 0 do return false;
+    // The reveal export calls back into this dispatcher. Keep the outer args.
+    saved: [13] u64;
+    for i in 0 .. 13 do saved[i] = g_host_scratch[i];
+    called := wasm_plugin_editor_reveal(editor.g_opener, id, line, col);
+    for i in 0 .. 13 do g_host_scratch[i] = saved[i];
+    if called == 0 do return false;
+    focus_editor_pane();
+    if editor.g_active != null do g_host_ctx.ed = editor.g_active;
+    return true;
+}
+
+focus_editor_pane :: () {
+    if g_host_ctx.window_mgr == null do return;
+    for &p in g_host_ctx.window_mgr.panes {
+        if str.equal(p.plugin_id, "odit.editor") {
+            g_host_ctx.window_mgr.focused_window_id = p.window_id;
+            wm.wm_bring_to_front(g_host_ctx.window_mgr, p.window_id);
+            return;
+        }
+    }
+}
+
 #export "__odit_host_dispatch" __odit_host_dispatch
 __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
     g_host_scratch[12] = 0;
+    if editor.g_active != null do g_host_ctx.ed = editor.g_active;
 
     switch opcode {
         // ---- A. Host Core & Command Palette (1..19) ----
@@ -582,9 +613,12 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             rel := guest_read_str(handle, arg_u32(0), arg_u32(1));
             if full := sanitize_rel_path(rel); full {
                 full_path := full->unwrap();
-                // If active file matches, return live dirty buffer
-                if str.equal(rel, g_host_ctx.ed.buf.path) || str.equal(full_path, g_host_ctx.ed.buf.path) {
-                    txt := editor.buffer_to_string(&g_host_ctx.ed.buf, context.temp_allocator);
+                // An open document wins over the file on disk, dirty or not.
+                live: &editor.TextBuffer = null;
+                if rel.count > 0 do live = editor.doc_buffer_for_path(rel);
+                if live == null && full_path.count > 0 do live = editor.doc_buffer_for_path(full_path);
+                if live != null {
+                    txt := editor.buffer_to_string(live, context.temp_allocator);
                     ret_i32(guest_write_out(handle, txt, arg_u32(2), arg_u32(3)));
                 } else {
                     contents := os.get_contents(full_path);
@@ -620,11 +654,11 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
         }
 
         case 55 { // editor_get_buffer_len() -> i32
-            ret_i32(editor.buffer_byte_len(&g_host_ctx.ed.buf));
+            ret_i32(editor.buffer_byte_len(g_host_ctx.ed.buf));
         }
 
         case 56 { // editor_get_buffer(out_ptr, out_cap) -> i32
-            txt := editor.buffer_to_string(&g_host_ctx.ed.buf, context.temp_allocator);
+            txt := editor.buffer_to_string(g_host_ctx.ed.buf, context.temp_allocator);
             ret_i32(guest_write_out(handle, txt, arg_u32(0), arg_u32(1)));
         }
 
@@ -633,14 +667,14 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             if out_ptr == 0 {
                 ret_i32(cast(i32) abi.AbiError.InvalidArg);
             } else {
-                cur := editor.buffer_get_abi_cursor(&g_host_ctx.ed.buf);
+                cur := editor.buffer_get_abi_cursor(g_host_ctx.ed.buf, &g_host_ctx.ed.caret);
                 res := wasm_plugin_mem_write(handle, out_ptr, &cur, cast(u32) sizeof abi.EditorCursor);
                 ret_i32(res);
             }
         }
 
         case 58 { // editor_open_file(path_ptr, path_len, line, col) -> i32
-            rel := guest_read_str(handle, arg_u32(0), arg_u32(1));
+            rel := str.copy(guest_read_str(handle, arg_u32(0), arg_u32(1)));
             line := arg_i32(2);
             col  := arg_i32(3);
             allow_core := false;
@@ -649,20 +683,22 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             }
             if allow_core || sanitize_rel_path(rel) {
                 from_path := str.copy(g_host_ctx.ed.buf.path);
-                from_line := g_host_ctx.ed.buf.cursor_line;
-                from_col  := g_host_ctx.ed.buf.cursor_col;
-                if editor.buffer_load_file(&g_host_ctx.ed.buf, rel) {
+                from_line := g_host_ctx.ed.caret.line;
+                from_col  := g_host_ctx.ed.caret.col;
+                opened := editor_try_opener(rel, line, col);
+                if !opened do opened = editor.open_path_in_view(g_host_ctx.ed, rel, line, col);
+                if opened {
+                    g_host_ctx.ed = editor.g_active;
                     if line > 0 {
-                        editor.buffer_set_cursor_1based(&g_host_ctx.ed.buf, line, col if col > 0 else 1);
                         editor.editor_ensure_cursor_visible(g_host_ctx.ed, g_host_ctx.window_mgr.editor_content.h);
                     }
-                    editor.nav_record_jump(&g_host_ctx.ed.nav, from_path, from_line, from_col,
-                        g_host_ctx.ed.buf.path, g_host_ctx.ed.buf.cursor_line, g_host_ctx.ed.buf.cursor_col);
+                    editor.nav_record_jump(&editor.g_nav, from_path, from_line, from_col,
+                        g_host_ctx.ed.buf.path, g_host_ctx.ed.caret.line, g_host_ctx.ed.caret.col);
                     if g_host_ctx.lsp_client != null && !allow_core {
-                        txt := editor.buffer_to_string(&g_host_ctx.ed.buf, context.temp_allocator);
+                        txt := editor.buffer_to_string(g_host_ctx.ed.buf, context.temp_allocator);
                         lsp.lsp_did_open(g_host_ctx.lsp_client, rel, txt);
                     }
-                    g_host_ctx.window_mgr.focused_window_id = 0;
+                    focus_editor_pane();
                     g_host_ctx.file_opened_dirty = true;
                     ret_i32(0);
                 } else {
@@ -672,25 +708,28 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             } else {
                 ret_i32(cast(i32) abi.AbiError.PermissionDenied);
             }
+            if rel.count > 0 do str.free(rel);
         }
 
         case 59 { // editor_set_cursor(line, col)
             from_path := str.copy(g_host_ctx.ed.buf.path);
-            from_line := g_host_ctx.ed.buf.cursor_line;
-            from_col  := g_host_ctx.ed.buf.cursor_col;
-            editor.buffer_set_cursor_1based(&g_host_ctx.ed.buf, arg_i32(0), arg_i32(1));
-            editor.nav_record_jump(&g_host_ctx.ed.nav, from_path, from_line, from_col,
-                g_host_ctx.ed.buf.path, g_host_ctx.ed.buf.cursor_line, g_host_ctx.ed.buf.cursor_col);
+            from_line := g_host_ctx.ed.caret.line;
+            from_col  := g_host_ctx.ed.caret.col;
+            editor.buffer_set_cursor_1based(g_host_ctx.ed.buf, &g_host_ctx.ed.caret, arg_i32(0), arg_i32(1));
+            editor.nav_record_jump(&editor.g_nav, from_path, from_line, from_col,
+                g_host_ctx.ed.buf.path, g_host_ctx.ed.caret.line, g_host_ctx.ed.caret.col);
             if from_path.count > 0 do str.free(from_path);
         }
 
         case 60 { // editor_set_gutter_marker(path_ptr, path_len, line, kind, rgba)
             path := guest_read_str(handle, arg_u32(0), arg_u32(1));
-            editor.buffer_set_gutter_marker(&g_host_ctx.ed.buf, path, cast(u32) arg_i32(2), arg_u32(3), arg_u32(4));
+            b := editor.doc_buffer_for_path(path);
+            if b == null do b = g_host_ctx.ed.buf;
+            editor.buffer_set_gutter_marker(b, path, cast(u32) arg_i32(2), arg_u32(3), arg_u32(4));
         }
 
         case 61 { // editor_clear_gutter_markers(kind)
-            editor.buffer_clear_gutter_markers(&g_host_ctx.ed.buf, arg_u32(0));
+            editor.clear_gutter_kind(arg_u32(0));
         }
 
         case 62 { // ast_get_symbols(path_ptr, path_len, out_ptr, out_cap) -> i32
@@ -764,13 +803,15 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
 
         case 67 { // editor_insert_text(text_ptr, text_len) -> i32
             txt := guest_read_str(handle, arg_u32(0), arg_u32(1));
-            editor.buffer_insert_text(&g_host_ctx.ed.buf, txt);
+            editor.buffer_insert_text(g_host_ctx.ed.buf, &g_host_ctx.ed.caret, txt);
+            editor.note_document_edit(g_host_ctx.ed);
+            g_host_ctx.edited_view = g_host_ctx.ed.id;
             editor.editor_ensure_cursor_visible(g_host_ctx.ed, g_host_ctx.window_mgr.editor_content.h);
             ret_i32(cast(i32) txt.count);
         }
 
         case 68 { // editor_get_selection(out_ptr, out_cap) -> i32
-            sel := editor.buffer_get_selected_text(&g_host_ctx.ed.buf, context.temp_allocator);
+            sel := editor.buffer_get_selected_text(g_host_ctx.ed.buf, &g_host_ctx.ed.caret, context.temp_allocator);
             ret_i32(guest_write_out(handle, sel, arg_u32(0), arg_u32(1)));
         }
 
@@ -780,7 +821,8 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             el := arg_i32(2) - 1;
             ec := arg_i32(3) - 1;
             txt := guest_read_str(handle, arg_u32(4), arg_u32(5));
-            b := &g_host_ctx.ed.buf;
+            b := g_host_ctx.ed.buf;
+            caret := &g_host_ctx.ed.caret;
             if sl < 0 do sl = 0;
             if sc < 0 do sc = 0;
             if el < 0 do el = 0;
@@ -789,24 +831,26 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
             if el >= b.lines.count do el = b.lines.count - 1;
             if sc > b.lines[sl].count do sc = b.lines[sl].count;
             if ec > b.lines[el].count do ec = b.lines[el].count;
-            b.sel_anchor_line = sl;
-            b.sel_anchor_col  = sc;
-            b.cursor_line     = el;
-            b.cursor_col      = ec;
-            b.has_sel         = (sl != el || sc != ec);
+            caret.sel_anchor_line = sl;
+            caret.sel_anchor_col  = sc;
+            caret.line            = el;
+            caret.col             = ec;
+            caret.has_sel         = (sl != el || sc != ec);
             if txt.count > 0 {
-                editor.buffer_insert_text(b, txt);
+                editor.buffer_insert_text(b, caret, txt);
             } else {
-                editor.buffer_delete_selection(b);
+                editor.buffer_delete_selection(b, caret);
             }
+            editor.note_document_edit(g_host_ctx.ed);
+            g_host_ctx.edited_view = g_host_ctx.ed.id;
             editor.editor_ensure_cursor_visible(g_host_ctx.ed, g_host_ctx.window_mgr.editor_content.h);
             ret_i32(cast(i32) txt.count);
         }
 
         case 70 { // editor_save() -> i32
-            ok := editor.buffer_save_file(&g_host_ctx.ed.buf);
+            ok := editor.buffer_save_file(g_host_ctx.ed.buf);
             if ok && g_host_ctx.lsp_client != null {
-                txt := editor.buffer_to_string(&g_host_ctx.ed.buf, context.temp_allocator);
+                txt := editor.buffer_to_string(g_host_ctx.ed.buf, context.temp_allocator);
                 lsp.lsp_did_save(g_host_ctx.lsp_client, g_host_ctx.ed.buf.path, txt);
             }
             ret_i32(0 if ok else cast(i32) abi.AbiError.Unknown);
@@ -1069,13 +1113,13 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
 
         case 92 { // debug_start(entry_ptr, entry_len) -> i32
             if g_host_ctx.ed.buf.dirty && g_host_ctx.ed.buf.path.count > 0 {
-                editor.buffer_save_file(&g_host_ctx.ed.buf);
+                editor.buffer_save_file(g_host_ctx.ed.buf);
             }
             entry := guest_read_str(handle, arg_u32(0), arg_u32(1));
             rc := services.dbg_start(
                 entry,
                 g_host_ctx.ed.buf.path,
-                cast(u32) (g_host_ctx.ed.buf.cursor_line + 1),
+                cast(u32) (g_host_ctx.ed.caret.line + 1),
                 g_host_ctx.ed.buf.version
             );
             ret_i32(rc);
@@ -1168,6 +1212,124 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
         case 107 { // term_title(handle, out_ptr, out_cap) -> i32
             title := terminal.term_title(arg_u32(0));
             ret_i32(guest_write_out(handle, title, arg_u32(1), arg_u32(2)));
+        }
+
+        case 110 { // editor_doc_open(path) -> doc id
+            path := guest_read_str(handle, arg_u32(0), arg_u32(1));
+            ret_u32(editor.doc_open(path));
+        }
+
+        case 111 { // editor_doc_close(doc, force) -> i32
+            ret_i32(editor.doc_close(arg_u32(0), arg_u32(1) != 0));
+        }
+
+        case 112 { // editor_list_docs(out, cap) -> byte count of u32 ids
+            ids: [48] u32;
+            n := 0;
+            for i in 0 .. 48 {
+                if !editor.g_docs[i].alive do continue;
+                ids[n] = editor.g_docs[i].id;
+                n += 1;
+            }
+            bytes := n * 4;
+            out_ptr := arg_u32(0);
+            out_cap := arg_u32(1);
+            if out_ptr != 0 && out_cap > 0 && n > 0 {
+                write_n := n;
+                if out_cap < cast(u32) bytes do write_n = cast(i32) (out_cap / 4);
+                if write_n > 0 {
+                    wasm_plugin_mem_write(handle, out_ptr, &ids[0], cast(u32) write_n * 4);
+                }
+            }
+            ret_i32(bytes);
+        }
+
+        case 113 { // editor_doc_path(doc, out, cap) -> i32
+            ret_i32(guest_write_out(handle, editor.doc_path(arg_u32(0)), arg_u32(1), arg_u32(2)));
+        }
+
+        case 114 { // editor_doc_dirty(doc) -> u32
+            ret_u32(1 if editor.doc_is_dirty(arg_u32(0)) else 0);
+        }
+
+        case 115 { // editor_view_create(doc, flags) -> view id
+            ret_u32(editor.view_create(arg_u32(0), arg_u32(1), handle));
+        }
+
+        case 116 { // editor_view_destroy(view)
+            editor.view_destroy(arg_u32(0));
+            g_host_ctx.ed = editor.g_active;
+        }
+
+        case 117 { // editor_view_bind(view, doc) -> i32
+            ok := editor.view_bind(arg_u32(0), arg_u32(1));
+            g_host_ctx.ed = editor.g_active;
+            ret_i32(0 if ok else cast(i32) abi.AbiError.NotFound);
+        }
+
+        case 118 { // editor_view_doc(view) -> doc id
+            ret_u32(editor.view_doc(arg_u32(0)));
+        }
+
+        case 119 { // editor_view_draw(view, x, y, w, h)
+            ed := editor.view_by_id(arg_u32(0));
+            if ed != null {
+                rect := wm.PaneRect.{
+                    ui.g_ui.origin_x + arg_f32(1),
+                    ui.g_ui.origin_y + arg_f32(2),
+                    arg_f32(3),
+                    arg_f32(4),
+                };
+                ed.view_x = arg_f32(1);
+                ed.view_y = arg_f32(2);
+                ed.view_w = rect.w;
+                ed.view_h = rect.h;
+                focused := editor.g_key_view == ed.id && g_host_ctx.editor_key_window == g_host_ctx.window_mgr.focused_window_id;
+                // Pointer and keys are pumped before this paint. The stored rect is pane-local;
+                // the host adds the pane's current origin, so a floating window stays aligned.
+                editor.editor_draw(ed, rect, focused, g_host_ctx.lsp_client);
+            }
+        }
+
+        case 120 { // editor_set_key_mode(view)  view 0 clears this pane
+            vid := arg_u32(0);
+            wid: u32 = 0;
+            if pane := wm.wm_find_pane_by_handle(g_host_ctx.window_mgr, handle); pane != null {
+                wid = pane.window_id;
+            }
+            if vid == 0 {
+                if g_host_ctx.editor_key_window == wid {
+                    g_host_ctx.editor_key_window = 0;
+                    editor.set_key_view(0);
+                }
+            } else {
+                editor.set_key_view(vid);
+                g_host_ctx.editor_key_window = wid;
+                g_host_ctx.ed = editor.g_active;
+            }
+        }
+
+        case 121 { // editor_view_get_cursor(view, out) -> i32
+            ed := editor.view_by_id(arg_u32(0));
+            out_ptr := arg_u32(1);
+            if ed == null || out_ptr == 0 {
+                ret_i32(cast(i32) abi.AbiError.InvalidArg);
+            } else {
+                cur := editor.buffer_get_abi_cursor(ed.buf, &ed.caret);
+                ret_i32(wasm_plugin_mem_write(handle, out_ptr, &cur, cast(u32) sizeof abi.EditorCursor));
+            }
+        }
+
+        case 122 { // editor_view_set_cursor(view, line, col)
+            ed := editor.view_by_id(arg_u32(0));
+            if ed != null {
+                editor.buffer_set_cursor_1based(ed.buf, &ed.caret, arg_i32(1), arg_i32(2));
+                editor.buffer_clear_selection(ed.buf, &ed.caret);
+            }
+        }
+
+        case 123 { // editor_register_opener()
+            editor.register_opener(handle);
         }
 
         case _ {

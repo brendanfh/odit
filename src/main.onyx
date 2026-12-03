@@ -28,6 +28,7 @@
 #load "./editor/gif_cache.onyx"
 #load "./editor/nav_history.onyx"
 #load "./editor/view.onyx"
+#load "./editor/documents.onyx"
 #load "./terminal/gvt.onyx"
 #load "./terminal/term.onyx"
 #load "./plugin/loader.onyx"
@@ -52,7 +53,6 @@ AppState :: struct {
     plugins_dir:      str;
     user_plugins_dir: str;
     window_mgr:       wm.WindowManager;
-    ed:              editor.EditorView;
     lsp_client:      lsp.LspClient;
     palette:         ui.CommandPalette;
     file_finder:     ui.FileFinder;
@@ -183,6 +183,12 @@ close_plugin_window :: (wid: u32) {
                 plugin.g_host_ctx.raw_key_window = 0;
                 plugin.g_host_ctx.raw_key_term = 0;
             }
+            if plugin.g_host_ctx.editor_key_window == wid {
+                plugin.g_host_ctx.editor_key_window = 0;
+                editor.set_key_view(0);
+            }
+            editor.views_destroy_owner(handle);
+            editor.clear_opener(handle);
             wm.wm_notify(&g_app.window_mgr, 1, "Closed plugin window");
             return;
         }
@@ -251,6 +257,7 @@ register_builtin_commands :: () {
     ui.palette_register(&g_app.palette, "wm.dock_left",         "Window: Dock Focused Pane Left",         "",         0);
     ui.palette_register(&g_app.palette, "wm.dock_right",        "Window: Dock Focused Pane Right",        "",         0);
     ui.palette_register(&g_app.palette, "wm.dock_bottom",       "Window: Dock Focused Pane Bottom",       "",         0);
+    ui.palette_register(&g_app.palette, "wm.dock_center",      "Window: Dock Focused Pane Center",       "",         0);
     ui.palette_register(&g_app.palette, "wm.reset_layout",      "Window: Reset Workspace Layout",         "",         0);
     ui.palette_register(&g_app.palette, "wm.close_focused",     "Window: Close Focused Plugin Pane",      "",         0);
     ui.palette_register(&g_app.palette, "plugin.reload_all",    "Plugins: Reload All .wasm Plugins",      "",         0);
@@ -266,7 +273,7 @@ register_builtin_commands :: () {
 apply_live_settings :: () {
     settings.settings_clamp(&settings.g_settings);
     theme.theme_apply_preset(settings.g_settings.theme);
-    editor.editor_sync_settings(&g_app.ed);
+    editor.editor_sync_settings(editor.g_active);
 }
 
 adjust_font_size :: (delta: f32) {
@@ -274,6 +281,38 @@ adjust_font_size :: (delta: f32) {
     apply_live_settings();
     settings.settings_save();
     wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Font size: {}px", cast(i32) settings.g_settings.editor_font_size));
+}
+
+find_editor_window :: () -> u32 {
+    for &pane in g_app.window_mgr.panes {
+        if str.equal(pane.plugin_id, "odit.editor") do return pane.window_id;
+    }
+    return 0;
+}
+
+// The center editor exists on the first frame, including when a saved layout omits it.
+spawn_editor_plugin :: () {
+    queued := "";
+    i := 0;
+    while i < g_app.startup_queue.count {
+        if str.contains(g_app.startup_queue[i], "editor.wasm") {
+            queued = g_app.startup_queue[i];
+            Array.remove_at(&g_app.startup_queue, i);
+            break;
+        }
+        i += 1;
+    }
+    if find_editor_window() == 0 {
+        path := queued;
+        if path.count == 0 do path = resolve_plugin_wasm("editor.wasm", context.temp_allocator);
+        if path.count > 0 {
+            wid := spawn_plugin_from_wasm(path);
+            if wid > 0 do plugin.focus_editor_pane();
+        }
+    } else {
+        plugin.focus_editor_pane();
+    }
+    if queued.count > 0 do str.free(queued);
 }
 
 find_terminal_window :: () -> u32 {
@@ -286,7 +325,10 @@ find_terminal_window :: () -> u32 {
 toggle_terminal :: () {
     wid := find_terminal_window();
     if wid != 0 && g_app.window_mgr.focused_window_id == wid {
-        g_app.window_mgr.focused_window_id = 0;
+        plugin.focus_editor_pane();
+        if g_app.window_mgr.focused_window_id == wid {
+            g_app.window_mgr.focused_window_id = 0;
+        }
         return;
     }
     if wid != 0 {
@@ -361,14 +403,14 @@ execute_command :: (cmd: &ui.CommandEntry) {
         theme.theme_load_font(settings.g_settings.font_path);
         wm.wm_notify(&g_app.window_mgr, 1, "Reloaded odit.json");
     } elseif str.equal(cmd.id, "editor.save") {
-        if editor.buffer_save_file(&g_app.ed.buf) {
-            if str.equal(g_app.ed.buf.path, settings.g_settings_path) {
+        if editor.buffer_save_file(editor.g_active.buf) {
+            if str.equal(editor.g_active.buf.path, settings.g_settings_path) {
                 settings.settings_load();
                 apply_live_settings();
                 theme.theme_load_font(settings.g_settings.font_path);
                 wm.wm_notify(&g_app.window_mgr, 1, "Saved & applied odit.json");
             } else {
-                wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Saved {}", g_app.ed.buf.path));
+                wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Saved {}", editor.g_active.buf.path));
             }
         } else {
             wm.wm_notify(&g_app.window_mgr, 3, "Failed to save file");
@@ -401,9 +443,11 @@ execute_command :: (cmd: &ui.CommandEntry) {
         wm.wm_notify(&g_app.window_mgr, 1,
             "Editing motions: Vim" if settings.g_settings.modal_editing else "Editing motions: Normal (Standard)");
     } elseif str.equal(cmd.id, "editor.undo") {
-        editor.buffer_undo(&g_app.ed.buf);
+        editor.buffer_undo(editor.g_active.buf, &editor.g_active.caret);
+        editor.note_document_edit(editor.g_active);
     } elseif str.equal(cmd.id, "editor.redo") {
-        editor.buffer_redo(&g_app.ed.buf);
+        editor.buffer_redo(editor.g_active.buf, &editor.g_active.caret);
+        editor.note_document_edit(editor.g_active);
     } elseif str.equal(cmd.id, "editor.back") {
         navigate_history(false);
     } elseif str.equal(cmd.id, "editor.forward") {
@@ -415,9 +459,9 @@ execute_command :: (cmd: &ui.CommandEntry) {
     } elseif str.equal(cmd.id, "lsp.definition") {
         request_definition();
     } elseif str.equal(cmd.id, "lsp.hover") {
-        lsp.lsp_request_hover(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        lsp.lsp_request_hover(&g_app.lsp_client, editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col, editor.g_active.id);
     } elseif str.equal(cmd.id, "lsp.completion") {
-        lsp.lsp_request_completion(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        lsp.lsp_request_completion(&g_app.lsp_client, editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col, editor.g_active.id);
     } elseif str.equal(cmd.id, "lsp.next_diag") {
         jump_next_diagnostic();
     } elseif str.equal(cmd.id, "lsp.restart") {
@@ -437,6 +481,8 @@ execute_command :: (cmd: &ui.CommandEntry) {
         if g_app.window_mgr.focused_window_id > 0 do wm.wm_set_pane_dock(&g_app.window_mgr, g_app.window_mgr.focused_window_id, .RightGrid);
     } elseif str.equal(cmd.id, "wm.dock_bottom") {
         if g_app.window_mgr.focused_window_id > 0 do wm.wm_set_pane_dock(&g_app.window_mgr, g_app.window_mgr.focused_window_id, .Bottom);
+    } elseif str.equal(cmd.id, "wm.dock_center") {
+        if g_app.window_mgr.focused_window_id > 0 do wm.wm_set_pane_dock(&g_app.window_mgr, g_app.window_mgr.focused_window_id, .MainArea);
     } elseif str.equal(cmd.id, "wm.reset_layout") {
         wm.wm_reset_layout(&g_app.window_mgr);
     } elseif str.equal(cmd.id, "wm.close_focused") {
@@ -448,29 +494,29 @@ execute_command :: (cmd: &ui.CommandEntry) {
         reload_all_plugins();
     } elseif str.equal(cmd.id, "debug.start") {
         if services.g_dbg.status == .Paused {
-            services.dbg_command(.Continue, g_app.ed.buf.version);
+            services.dbg_command(.Continue, editor.g_active.buf.version);
         } elseif services.g_dbg.status == .Running {
-            services.dbg_command(.Pause, g_app.ed.buf.version);
+            services.dbg_command(.Pause, editor.g_active.buf.version);
         } else {
-            if g_app.ed.buf.dirty && g_app.ed.buf.path.count > 0 {
-                editor.buffer_save_file(&g_app.ed.buf);
+            if editor.g_active.buf.dirty && editor.g_active.buf.path.count > 0 {
+                editor.buffer_save_file(editor.g_active.buf);
             }
-            rc := services.dbg_start("", g_app.ed.buf.path, cast(u32) (g_app.ed.buf.cursor_line + 1), g_app.ed.buf.version);
+            rc := services.dbg_start("", editor.g_active.buf.path, cast(u32) (editor.g_active.caret.line + 1), editor.g_active.buf.version);
             if rc != 0 do wm.wm_notify(&g_app.window_mgr, 3, services.g_dbg.last_error);
             else       do wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Debugging {}...", services.g_dbg.entry_path));
         }
     } elseif str.equal(cmd.id, "debug.toggle_bp") {
-        ln := cast(u32) (g_app.ed.buf.cursor_line + 1);
-        added := services.dbg_toggle_breakpoint(g_app.ed.buf.path, ln);
-        wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at {}:{}", "Set" if added != 0 else "Removed", g_app.ed.buf.path, ln));
+        ln := cast(u32) (editor.g_active.caret.line + 1);
+        added := services.dbg_toggle_breakpoint(editor.g_active.buf.path, ln);
+        wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at {}:{}", "Set" if added != 0 else "Removed", editor.g_active.buf.path, ln));
     } elseif str.equal(cmd.id, "debug.step_over") {
-        services.dbg_command(.StepOver, g_app.ed.buf.version);
+        services.dbg_command(.StepOver, editor.g_active.buf.version);
     } elseif str.equal(cmd.id, "debug.step_into") {
-        services.dbg_command(.StepInto, g_app.ed.buf.version);
+        services.dbg_command(.StepInto, editor.g_active.buf.version);
     } elseif str.equal(cmd.id, "debug.step_out") {
-        services.dbg_command(.StepOut, g_app.ed.buf.version);
+        services.dbg_command(.StepOut, editor.g_active.buf.version);
     } elseif str.equal(cmd.id, "debug.stop") {
-        services.dbg_command(.Stop, g_app.ed.buf.version);
+        services.dbg_command(.Stop, editor.g_active.buf.version);
         wm.wm_notify(&g_app.window_mgr, 1, "Debugger stopped");
     } elseif str.equal(cmd.id, "terminal.toggle") {
         toggle_terminal();
@@ -494,24 +540,47 @@ find_loaded_plugin :: (handle: u32) -> &plugin.LoadedPlugin {
 }
 
 sync_diagnostic_gutter_markers :: () {
-    editor.buffer_clear_gutter_markers(&g_app.ed.buf, cast(u32) abi.GutterMarkerKind.DiagnosticErr);
-    editor.buffer_clear_gutter_markers(&g_app.ed.buf, cast(u32) abi.GutterMarkerKind.DiagnosticWarn);
+    editor.clear_gutter_kind(cast(u32) abi.GutterMarkerKind.DiagnosticErr);
+    editor.clear_gutter_kind(cast(u32) abi.GutterMarkerKind.DiagnosticWarn);
     for &d in g_app.lsp_client.diagnostics {
+        b := editor.doc_buffer_for_path(d.path);
+        if b == null do continue;
         kind := cast(u32) abi.GutterMarkerKind.DiagnosticWarn;
         if d.severity == 1 do kind = cast(u32) abi.GutterMarkerKind.DiagnosticErr;
         col  := theme.get_color(.Error) if d.severity == 1 else theme.get_color(.Warning);
-        editor.buffer_set_gutter_marker(&g_app.ed.buf, d.path, d.line, kind, col);
+        editor.buffer_set_gutter_marker(b, d.path, d.line, kind, col);
     }
 }
 
 sync_debug_gutter_markers :: () {
-    editor.buffer_clear_gutter_markers(&g_app.ed.buf, cast(u32) abi.GutterMarkerKind.Breakpoint);
-    editor.buffer_clear_gutter_markers(&g_app.ed.buf, cast(u32) abi.GutterMarkerKind.DebugCurrent);
+    editor.clear_gutter_kind(cast(u32) abi.GutterMarkerKind.Breakpoint);
+    editor.clear_gutter_kind(cast(u32) abi.GutterMarkerKind.DebugCurrent);
     for &bp in services.g_dbg.breakpoints {
-        editor.buffer_set_gutter_marker(&g_app.ed.buf, bp.path, bp.line, cast(u32) abi.GutterMarkerKind.Breakpoint, theme.get_color(.Error));
+        b := editor.doc_buffer_for_path(bp.path);
+        if b == null do continue;
+        editor.buffer_set_gutter_marker(b, bp.path, bp.line, cast(u32) abi.GutterMarkerKind.Breakpoint, theme.get_color(.Error));
     }
     if services.g_dbg.status == .Paused && services.g_dbg.current_line > 0 {
-        editor.buffer_set_gutter_marker(&g_app.ed.buf, services.g_dbg.source_path, services.g_dbg.current_line, cast(u32) abi.GutterMarkerKind.DebugCurrent, theme.get_color(.Warning));
+        b := editor.doc_buffer_for_path(services.g_dbg.source_path);
+        if b != null {
+            editor.buffer_set_gutter_marker(b, services.g_dbg.source_path, services.g_dbg.current_line, cast(u32) abi.GutterMarkerKind.DebugCurrent, theme.get_color(.Warning));
+        }
+    }
+}
+
+// didOpen every .onyx document a view still shows, and didClose the rest.
+sync_lsp_documents :: () {
+    for i in 0 .. editor.DOC_CAP {
+        d := &editor.g_docs[i];
+        if !d.alive do continue;
+        if d.view_count > 0 {
+            if str.ends_with(d.buf.path, ".onyx") && !lsp.lsp_has_doc(&g_app.lsp_client, d.buf.path) {
+                txt := editor.buffer_to_string(&d.buf, context.temp_allocator);
+                lsp.lsp_did_open(&g_app.lsp_client, d.buf.path, txt);
+            }
+        } else {
+            lsp.lsp_did_close(&g_app.lsp_client, d.buf.path);
+        }
     }
 }
 
@@ -520,10 +589,10 @@ jump_next_diagnostic :: () {
         wm.wm_notify(&g_app.window_mgr, 1, "No LSP diagnostics");
         return;
     }
-    cur_line := cast(u32) (g_app.ed.buf.cursor_line + 1);
+    cur_line := cast(u32) (editor.g_active.caret.line + 1);
     chosen := &g_app.lsp_client.diagnostics[0];
     for &d in g_app.lsp_client.diagnostics {
-        if str.equal(d.path, g_app.ed.buf.path) && d.line > cur_line {
+        if str.equal(d.path, editor.g_active.buf.path) && d.line > cur_line {
             chosen = d;
             break;
         }
@@ -536,30 +605,42 @@ jump_next_diagnostic :: () {
 }
 
 open_file_in_editor :: (path: str, line: i32 = 1, col: i32 = 1) -> bool {
-    if !str.equal(path, g_app.ed.buf.path) {
-        if !editor.buffer_load_file(&g_app.ed.buf, path) do return false;
-        txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
+    prev := str.copy(editor.g_active.buf.path);
+    opened := plugin.editor_try_opener(path, line, col);
+    if !opened do opened = editor.open_path_in_view(editor.g_active, path, line, col);
+    if !opened {
+        if prev.count > 0 do str.free(prev);
+        return false;
+    }
+    ed := editor.g_active;
+    if !str.equal(path, prev) {
+        txt := editor.buffer_to_string(ed.buf, context.temp_allocator);
         lsp.lsp_did_open(&g_app.lsp_client, path, txt);
         broadcast_event(.ActiveFileChanged, .ActiveFileChanged, path);
     }
-    editor.buffer_set_cursor_1based(&g_app.ed.buf, line, col);
-    editor.buffer_clear_selection(&g_app.ed.buf);
-    editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
-    editor.editor_ensure_cursor_visible_x(&g_app.ed, g_app.window_mgr.editor_content.w);
-    g_app.ed.blink_timer = 0.0;
-    g_app.window_mgr.focused_window_id = 0;
+    h := g_app.window_mgr.editor_content.h;
+    w := g_app.window_mgr.editor_content.w;
+    if ed.view_h > 1.0 do h = ed.view_h;
+    if ed.view_w > 1.0 do w = ed.view_w;
+    editor.editor_ensure_cursor_visible(ed, h);
+    editor.editor_ensure_cursor_visible_x(ed, w);
+    ed.blink_timer = 0.0;
+    plugin.focus_editor_pane();
+    sync_diagnostic_gutter_markers();
+    sync_debug_gutter_markers();
+    if prev.count > 0 do str.free(prev);
     return true;
 }
 
 // Open `path` and push the caret we left onto the jump stack.
 open_file_remembering :: (path: str, line: i32, col: i32) -> bool {
-    from_path := str.copy(g_app.ed.buf.path);
-    from_line := g_app.ed.buf.cursor_line;
-    from_col  := g_app.ed.buf.cursor_col;
+    from_path := str.copy(editor.g_active.buf.path);
+    from_line := editor.g_active.caret.line;
+    from_col  := editor.g_active.caret.col;
     ok := open_file_in_editor(path, line, col);
     if ok {
-        editor.nav_record_jump(&g_app.ed.nav, from_path, from_line, from_col,
-            g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        editor.nav_record_jump(&editor.g_nav, from_path, from_line, from_col,
+            editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col);
     }
     if from_path.count > 0 do str.free(from_path);
     return ok;
@@ -567,15 +648,16 @@ open_file_remembering :: (path: str, line: i32, col: i32) -> bool {
 
 // Load a file without notifying the language server (settings JSON).
 load_file_remembering :: (path: str) -> bool {
-    from_path := str.copy(g_app.ed.buf.path);
-    from_line := g_app.ed.buf.cursor_line;
-    from_col  := g_app.ed.buf.cursor_col;
-    ok := editor.buffer_load_file(&g_app.ed.buf, path);
+    from_path := str.copy(editor.g_active.buf.path);
+    from_line := editor.g_active.caret.line;
+    from_col  := editor.g_active.caret.col;
+    ok := plugin.editor_try_opener(path, 1, 1);
+    if !ok do ok = editor.open_path_in_view(editor.g_active, path, 1, 1);
     if ok {
-        editor.nav_record_jump(&g_app.ed.nav, from_path, from_line, from_col,
-            g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
-        g_app.window_mgr.focused_window_id = 0;
-        g_app.ed.blink_timer = 0.0;
+        editor.nav_record_jump(&editor.g_nav, from_path, from_line, from_col,
+            editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col);
+        plugin.focus_editor_pane();
+        editor.g_active.blink_timer = 0.0;
     }
     if from_path.count > 0 do str.free(from_path);
     return ok;
@@ -584,23 +666,24 @@ load_file_remembering :: (path: str) -> bool {
 // `mark.path` is freed. A mark that was never set is ignored.
 commit_marked_jump :: (mark: editor.NavMark) {
     if !mark.valid do return;
-    editor.nav_record_jump(&g_app.ed.nav, mark.path, mark.line, mark.col,
-        g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    editor.nav_record_jump(&editor.g_nav, mark.path, mark.line, mark.col,
+        editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col);
     if mark.path.count > 0 do str.free(mark.path);
 }
 
-request_definition :: () {
-    if g_app.lsp_client.state == .Ready && g_app.ed.buf.path.count > 0 {
-        editor.nav_set_mark(&g_app.ed.nav.def_mark, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+request_definition :: (ed: &editor.EditorView = null) {
+    if ed == null do ed = editor.g_active;
+    if g_app.lsp_client.state == .Ready && ed.buf.path.count > 0 {
+        editor.nav_set_mark(&editor.g_nav.def_mark, ed.buf.path, ed.caret.line, ed.caret.col);
     }
-    lsp.lsp_request_definition(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+    lsp.lsp_request_definition(&g_app.lsp_client, ed.buf.path, ed.caret.line, ed.caret.col);
 }
 
 begin_find :: (mode: ui.FindMode) {
     fresh := !g_app.find_overlay.open;
     ui.find_open(&g_app.find_overlay, mode);
     if fresh {
-        editor.nav_set_mark(&g_app.ed.nav.find_mark, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+        editor.nav_set_mark(&editor.g_nav.find_mark, editor.g_active.buf.path, editor.g_active.caret.line, editor.g_active.caret.col);
     }
 }
 
@@ -608,19 +691,19 @@ begin_find :: (mode: ui.FindMode) {
 close_find :: () {
     if !g_app.find_overlay.open do return;
     ui.find_close(&g_app.find_overlay);
-    commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
+    commit_marked_jump(editor.nav_take_mark(&editor.g_nav.find_mark));
 }
 
 // `forward` false walks to an older location. The stack entry is restored
-// into the editor; Back/Forward themselves are not recorded again.
+// through the opener; Back/Forward themselves are not recorded again.
 navigate_history :: (forward: bool) {
-    ed := &g_app.ed;
-    prior := ed.nav.index;
+    ed := editor.g_active;
+    prior := editor.g_nav.index;
     ok := false;
     if forward {
-        ok = editor.nav_forward(&ed.nav, ed.buf.path, ed.buf.cursor_line, ed.buf.cursor_col);
+        ok = editor.nav_forward(&editor.g_nav, ed.buf.path, ed.caret.line, ed.caret.col);
     } else {
-        ok = editor.nav_back(&ed.nav, ed.buf.path, ed.buf.cursor_line, ed.buf.cursor_col);
+        ok = editor.nav_back(&editor.g_nav, ed.buf.path, ed.caret.line, ed.caret.col);
     }
     if !ok {
         msg := "No later location";
@@ -629,20 +712,20 @@ navigate_history :: (forward: bool) {
         return;
     }
 
-    loc := &ed.nav.locs[ed.nav.index];
+    loc := &editor.g_nav.locs[editor.g_nav.index];
     path := str.copy(loc.path);
     line := loc.line;
     col  := loc.col;
     opened := open_file_in_editor(path, line + 1, col + 1);
     if path.count > 0 do str.free(path);
     if !opened {
-        ed.nav.index = prior;
+        editor.g_nav.index = prior;
         wm.wm_notify(&g_app.window_mgr, 3, "Couldn't open that location");
         return;
     }
     verb := "Forward";
     if !forward do verb = "Back";
-    wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} to {}:{}", verb, ed.buf.path, ed.buf.cursor_line + 1));
+    wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} to {}:{}", verb, editor.g_active.buf.path, editor.g_active.caret.line + 1));
 }
 
 run_headless_selftest :: () {
@@ -664,13 +747,13 @@ run_headless_selftest :: () {
     wm.wm_init(&g_app.window_mgr);
     g_app.window_mgr.autosave = false;
     ui.palette_init(&g_app.palette);
-    editor.buffer_init(&g_app.ed.buf);
-    editor.buffer_load_file(&g_app.ed.buf, "src/settings.onyx");
+    editor.store_boot();
+    editor.buffer_load_file(editor.g_active.buf, &editor.g_active.caret, "src/settings.onyx");
     services.dbg_init();
 
     lsp.lsp_init(&g_app.lsp_client);
     lsp_started := lsp.lsp_start(&g_app.lsp_client);
-    plugin.host_abi_bind(g_app.workspace_root, &g_app.window_mgr, &g_app.ed, &g_app.palette, &g_app.lsp_client);
+    plugin.host_abi_bind(g_app.workspace_root, &g_app.window_mgr, editor.g_active, &g_app.palette, &g_app.lsp_client);
 
     if !plugin.plugin_runtime_init() {
         println("[odit] FAIL: plugin_runtime_init failed");
@@ -681,12 +764,13 @@ run_headless_selftest :: () {
     ws_files := services.workspace_find_files(".", ".onyx", context.temp_allocator);
     printf("[odit] Workspace .onyx files discovered: {}\n", ws_files.count);
 
+    wid_ed  := spawn_plugin_from_wasm("build/plugins/editor.wasm");
     wid_fe  := spawn_plugin_from_wasm("build/plugins/file_explorer.wasm");
     wid_br  := spawn_plugin_from_wasm("build/plugins/build_run.wasm");
     wid_wat := spawn_plugin_from_wasm("build/plugins/wasm_inspector.wasm");
     wid_doc := spawn_plugin_from_wasm("build/plugins/docs_browser.wasm");
     wid_w   := spawn_plugin_from_wasm("build/plugins/welcome.wasm");
-    if wid_fe == 0 || wid_br == 0 || wid_wat == 0 || wid_doc == 0 || wid_w == 0 {
+    if wid_ed == 0 || wid_fe == 0 || wid_br == 0 || wid_wat == 0 || wid_doc == 0 || wid_w == 0 {
         println("[odit] FAIL: could not spawn all WASM plugins");
         lsp.lsp_shutdown(&g_app.lsp_client);
         os.exit(1);
@@ -714,8 +798,8 @@ run_headless_selftest :: () {
             alloc.clear_temp_allocator();
             if lsp.lsp_poll(&g_app.lsp_client, 0.05f) && !opened {
                 opened = true;
-                txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
-                lsp.lsp_did_open(&g_app.lsp_client, g_app.ed.buf.path, txt);
+                txt := editor.buffer_to_string(editor.g_active.buf, context.temp_allocator);
+                lsp.lsp_did_open(&g_app.lsp_client, editor.g_active.buf.path, txt);
             }
             if g_app.lsp_client.symbols.count > 0 {
                 break;
@@ -734,11 +818,11 @@ run_headless_selftest :: () {
             lsp.lsp_shutdown(&g_app.lsp_client);
             os.exit(1);
         }
-        broadcast_event(.SymbolsUpdated, .SymbolsUpdated, g_app.ed.buf.path);
+        broadcast_event(.SymbolsUpdated, .SymbolsUpdated, editor.g_active.buf.path);
     }
 
     // Trigger events & verify commands from all 3 loaded WASM plugins
-    broadcast_event(.ActiveFileChanged, .ActiveFileChanged, g_app.ed.buf.path);
+    broadcast_event(.ActiveFileChanged, .ActiveFileChanged, editor.g_active.buf.path);
     printf("[odit] Commands registered (host + WASM): {}\n", g_app.palette.commands.count);
     for &c in g_app.palette.commands {
         printf("  - [win={}] {} ({})\n", c.window_id, c.label, c.id);
@@ -861,9 +945,9 @@ run_headless_selftest :: () {
                 printf("[odit] FAIL: File Explorer trapped on file click: {}\n", err);
                 os.exit(1);
             }
-            printf("[odit] Active file after File Explorer folder+file click: '{}'\n", g_app.ed.buf.path);
-            if !str.equal(g_app.ed.buf.path, "abi/abi.onyx") {
-                printf("[odit] FAIL: Expected active file 'abi/abi.onyx', got '{}'\n", g_app.ed.buf.path);
+            printf("[odit] Active file after File Explorer folder+file click: '{}'\n", editor.g_active.buf.path);
+            if !str.equal(editor.g_active.buf.path, "abi/abi.onyx") {
+                printf("[odit] FAIL: Expected active file 'abi/abi.onyx', got '{}'\n", editor.g_active.buf.path);
                 os.exit(1);
             }
             println("[odit] PASS: File Explorer folder expand & file open clicks succeeded!");
@@ -882,9 +966,11 @@ run_headless_selftest :: () {
         println("[odit] FAIL: Default RightGrid pane has degenerate size");
         os.exit(1);
     }
-    hit0 := wm.wm_content_pane_at(&g_app.window_mgr, 100.0f, 100.0f);
-    if hit0 != 0 {
-        printf("[odit] FAIL: Expected editor hit (0) with zero floating panes, got {}\n", hit0);
+    hit0 := wm.wm_content_pane_at(&g_app.window_mgr,
+        g_app.window_mgr.editor_content.x + 20.0f,
+        g_app.window_mgr.editor_content.y + 20.0f);
+    if hit0 != wid_ed {
+        printf("[odit] FAIL: Expected editor plugin hit {}, got {}\n", wid_ed, hit0);
         os.exit(1);
     }
 
@@ -1213,18 +1299,18 @@ main :: (args: [] cstr) {
     ui.palette_init(&g_app.palette);
     ui.finder_init(&g_app.file_finder);
     ui.find_init(&g_app.find_overlay);
-    editor.editor_init(&g_app.ed);
+    editor.store_boot();
 
-    if !editor.buffer_load_file(&g_app.ed.buf, initial_file) {
-        editor.buffer_set_text(&g_app.ed.buf, "// Welcome to Onyx Editor (odit)\nuse core { println }\n\nmain :: () {\n    println(\"Hello from Onyx!\");\n}\n");
-        g_app.ed.buf.path = str.copy(initial_file);
+    if !editor.buffer_load_file(editor.g_active.buf, &editor.g_active.caret, initial_file) {
+        editor.buffer_set_text(editor.g_active.buf, &editor.g_active.caret, "// Welcome to Onyx Editor (odit)\nuse core { println }\n\nmain :: () {\n    println(\"Hello from Onyx!\");\n}\n");
+        editor.g_active.buf.path = str.copy(initial_file);
     }
 
     lsp.lsp_init(&g_app.lsp_client);
     lsp.lsp_start(&g_app.lsp_client);
     services.dbg_init();
 
-    plugin.host_abi_bind(g_app.workspace_root, &g_app.window_mgr, &g_app.ed, &g_app.palette, &g_app.lsp_client);
+    plugin.host_abi_bind(g_app.workspace_root, &g_app.window_mgr, editor.g_active, &g_app.palette, &g_app.lsp_client);
     register_builtin_commands();
 
     if plugin.plugin_runtime_init() {
@@ -1244,6 +1330,7 @@ main :: (args: [] cstr) {
             br_p := resolve_plugin_wasm("build_run.wasm", context.temp_allocator);
             if br_p.count > 0 do g_app.startup_queue << str.copy(br_p);
         }
+        spawn_editor_plugin();
     } else {
         wm.wm_notify(&g_app.window_mgr, 3, "WASM runtime failed to initialize (check libonyx)");
     }
@@ -1265,13 +1352,13 @@ main :: (args: [] cstr) {
         loop_clock = now;
         dt := cast(f32) dt64;
 
-        ed_blink_before := blink_phase(g_app.ed.blink_timer);
+        ed_blink_before := blink_phase(editor.g_active.blink_timer);
         ui_blink_before := blink_phase(ui.g_ui.blink_timer);
         toast_before := g_app.window_mgr.toast_timer;
         hover_before := g_app.lsp_client.hover_visible;
         comp_before := g_app.lsp_client.comp_open;
-        scroll_x_before := g_app.ed.scroll_x;
-        scroll_y_before := g_app.ed.scroll_y;
+        scroll_x_before := editor.g_active.scroll_x;
+        scroll_y_before := editor.g_active.scroll_y;
         overlay_before := g_app.palette.open || g_app.file_finder.open || g_app.settings_view.open || g_app.find_overlay.open;
 
         // Spawn at most one queued startup plugin per wakeup so Raylib keeps
@@ -1296,20 +1383,23 @@ main :: (args: [] cstr) {
         // Non-blocking Onyx LSP poll every wakeup (pipes drain even when we do not draw).
         lsp_visual := false;
         if lsp.lsp_poll(&g_app.lsp_client, dt) {
-            txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
-            lsp.lsp_did_open(&g_app.lsp_client, g_app.ed.buf.path, txt);
             wm.wm_notify(&g_app.window_mgr, 1, "Onyx LSP connected");
             lsp_visual = true;
         }
-        if g_app.lsp_client.change_pending && g_app.lsp_client.change_timer <= 0.0f {
-            txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
-            lsp.lsp_flush_change(&g_app.lsp_client, txt);
-            lsp_visual = true;
+        sync_lsp_documents();
+        due := lsp.lsp_due_path(&g_app.lsp_client);
+        if due.count > 0 {
+            b := editor.doc_buffer_for_path(due);
+            if b != null {
+                txt := editor.buffer_to_string(b, context.temp_allocator);
+                lsp.lsp_flush_change(&g_app.lsp_client, due, txt);
+                lsp_visual = true;
+            }
         }
         if g_app.lsp_client.diagnostics_dirty {
             g_app.lsp_client.diagnostics_dirty = false;
             sync_diagnostic_gutter_markers();
-            broadcast_event(.DiagnosticsUpdated, .DiagnosticsUpdated, g_app.ed.buf.path);
+            broadcast_event(.DiagnosticsUpdated, .DiagnosticsUpdated, editor.g_active.buf.path);
             lsp_visual = true;
         }
         if g_app.lsp_client.symbols_dirty {
@@ -1320,12 +1410,12 @@ main :: (args: [] cstr) {
         if g_app.lsp_client.pending_jump {
             loc := g_app.lsp_client.pending_jump->unwrap();
             g_app.lsp_client.pending_jump = .None;
-            mark := editor.nav_take_mark(&g_app.ed.nav.def_mark);
+            mark := editor.nav_take_mark(&editor.g_nav.def_mark);
             if !mark.valid {
                 mark.valid = true;
-                mark.path = str.copy(g_app.ed.buf.path);
-                mark.line = g_app.ed.buf.cursor_line;
-                mark.col  = g_app.ed.buf.cursor_col;
+                mark.path = str.copy(editor.g_active.buf.path);
+                mark.line = editor.g_active.caret.line;
+                mark.col  = editor.g_active.caret.col;
             }
             if open_file_in_editor(loc.path, cast(i32) loc.line, cast(i32) loc.column) {
                 commit_marked_jump(mark);
@@ -1356,7 +1446,7 @@ main :: (args: [] cstr) {
             close_find();
             if g_app.file_finder.open do ui.finder_close(&g_app.file_finder);
             else do ui.finder_open(&g_app.file_finder, g_app.workspace_root);
-        } elseif (ctrl && raylib.IsKeyPressed(.F)) || (g_app.ed.motion.style == .Vim && g_app.ed.motion.mode == .Normal && raylib.IsKeyPressed(.SLASH)) {
+        } elseif (ctrl && raylib.IsKeyPressed(.F)) || (editor.g_active.motion.style == .Vim && editor.g_active.motion.mode == .Normal && raylib.IsKeyPressed(.SLASH)) {
             g_app.settings_view.open = false;
             ui.palette_close(&g_app.palette);
             ui.finder_close(&g_app.file_finder);
@@ -1374,30 +1464,30 @@ main :: (args: [] cstr) {
         } elseif raylib.IsKeyPressed(.F8) {
             jump_next_diagnostic();
         } elseif raylib.IsKeyPressed(.F9) {
-            ln := cast(u32) (g_app.ed.buf.cursor_line + 1);
-            added := services.dbg_toggle_breakpoint(g_app.ed.buf.path, ln);
-            wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at {}:{}", "Set" if added != 0 else "Removed", g_app.ed.buf.path, ln));
+            ln := cast(u32) (editor.g_active.caret.line + 1);
+            added := services.dbg_toggle_breakpoint(editor.g_active.buf.path, ln);
+            wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at {}:{}", "Set" if added != 0 else "Removed", editor.g_active.buf.path, ln));
         } elseif raylib.IsKeyPressed(.F5) {
             if shift {
-                services.dbg_command(.Stop, g_app.ed.buf.version);
+                services.dbg_command(.Stop, editor.g_active.buf.version);
                 wm.wm_notify(&g_app.window_mgr, 1, "Debugger stopped");
             } elseif services.g_dbg.status == .Paused {
-                services.dbg_command(.Continue, g_app.ed.buf.version);
+                services.dbg_command(.Continue, editor.g_active.buf.version);
             } elseif services.g_dbg.status == .Running {
-                services.dbg_command(.Pause, g_app.ed.buf.version);
+                services.dbg_command(.Pause, editor.g_active.buf.version);
             } else {
-                if g_app.ed.buf.dirty && g_app.ed.buf.path.count > 0 {
-                    editor.buffer_save_file(&g_app.ed.buf);
+                if editor.g_active.buf.dirty && editor.g_active.buf.path.count > 0 {
+                    editor.buffer_save_file(editor.g_active.buf);
                 }
-                rc := services.dbg_start("", g_app.ed.buf.path, cast(u32) (g_app.ed.buf.cursor_line + 1), g_app.ed.buf.version);
+                rc := services.dbg_start("", editor.g_active.buf.path, cast(u32) (editor.g_active.caret.line + 1), editor.g_active.buf.version);
                 if rc != 0 do wm.wm_notify(&g_app.window_mgr, 3, services.g_dbg.last_error);
                 else       do wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Debugging {}...", services.g_dbg.entry_path));
             }
         } elseif raylib.IsKeyPressed(.F10) && services.g_dbg.status == .Paused {
-            services.dbg_command(.StepOver, g_app.ed.buf.version);
+            services.dbg_command(.StepOver, editor.g_active.buf.version);
         } elseif raylib.IsKeyPressed(.F11) && services.g_dbg.status == .Paused {
-            if shift do services.dbg_command(.StepOut, g_app.ed.buf.version);
-            else     do services.dbg_command(.StepInto, g_app.ed.buf.version);
+            if shift do services.dbg_command(.StepOut, editor.g_active.buf.version);
+            else     do services.dbg_command(.StepInto, editor.g_active.buf.version);
         } elseif ctrl && (raylib.IsKeyPressed(.EQUAL) || raylib.IsKeyPressed(.KP_ADD)) {
             adjust_font_size(2.0f);
         } elseif ctrl && (raylib.IsKeyPressed(.MINUS) || raylib.IsKeyPressed(.KP_SUBTRACT)) {
@@ -1427,12 +1517,25 @@ main :: (args: [] cstr) {
             lsp_visual = true;
         }
 
-        // Focus routing: clear plugin text input focus when main editor is focused
+        // Focus routing: the editor pane is focused even on the frame it was clicked,
+        // before its render calls editor_set_key_mode. An embedded view is focused
+        // when its pane still holds editor key mode from the previous frame.
         mpos := raylib.GetMousePosition();
-        editor_focused := g_app.window_mgr.focused_window_id == 0 && !overlay_open;
+        editor_wid := find_editor_window();
+        editor_pane_focused := editor_wid != 0 && editor_wid == g_app.window_mgr.focused_window_id;
+        editor_key_focused := plugin.g_host_ctx.editor_key_window != 0 &&
+            plugin.g_host_ctx.editor_key_window == g_app.window_mgr.focused_window_id;
+        editor_focused := !overlay_open && (editor_pane_focused || editor_key_focused);
         if editor_focused do ui.ui_clear_focused_input();
-        editor_mouse_blocked := overlay_open || wm.wm_is_busy(&g_app.window_mgr) ||
-                                wm.wm_point_over_floating(&g_app.window_mgr, mpos.x, mpos.y);
+        // A foreign float covers the text. The editor's own floating pane does not:
+        // its content is the text, not something sitting on top of it.
+        editor_mouse_blocked := overlay_open || wm.wm_is_busy(&g_app.window_mgr);
+        if !editor_mouse_blocked && wm.wm_point_over_floating(&g_app.window_mgr, mpos.x, mpos.y) {
+            top := wm.wm_content_pane_at(&g_app.window_mgr, mpos.x, mpos.y);
+            own := editor_wid;
+            if plugin.g_host_ctx.editor_key_window != 0 do own = plugin.g_host_ctx.editor_key_window;
+            if top != own do editor_mouse_blocked = true;
+        }
 
         // Caret blink and plugin GIF timers advance even when this wakeup does not draw.
         term_blink_before := terminal.term_blink_phase();
@@ -1441,42 +1544,65 @@ main :: (args: [] cstr) {
         term_io := terminal.term_pump_io();
         terminal.term_sync_clipboard();
 
-        // Update core code editor
-        ed_ev := editor.editor_update(&g_app.ed, g_app.window_mgr.editor_content, editor_focused, dt, editor_mouse_blocked, &g_app.lsp_client);
+        // Update the editor view the plugin is showing. The rect was recorded by editor_view_draw.
+        input_ed := editor.g_active;
+        if editor.g_key_view != 0 && plugin.g_host_ctx.editor_key_window == g_app.window_mgr.focused_window_id {
+            keyed := editor.view_by_id(editor.g_key_view);
+            if keyed != null do input_ed = keyed;
+        }
+        input_rect := g_app.window_mgr.editor_content;
+        if input_ed.view_h > 1.0f {
+            origin_x := g_app.window_mgr.editor_content.x;
+            origin_y := g_app.window_mgr.editor_content.y;
+            pane_id := plugin.g_host_ctx.editor_key_window;
+            if pane_id == 0 do pane_id = editor_wid;
+            if pane := wm.wm_find_pane(&g_app.window_mgr, pane_id); pane != null {
+                origin_x = pane.content_rect.x;
+                origin_y = pane.content_rect.y;
+            }
+            input_rect = .{
+                origin_x + input_ed.view_x,
+                origin_y + input_ed.view_y,
+                input_ed.view_w,
+                input_ed.view_h,
+            };
+        }
+        ed_ev := editor.editor_update(input_ed, input_rect, editor_focused, dt, editor_mouse_blocked, &g_app.lsp_client);
         if ed_ev.toggle_breakpoint_line > 0 {
-            added := services.dbg_toggle_breakpoint(g_app.ed.buf.path, ed_ev.toggle_breakpoint_line);
+            added := services.dbg_toggle_breakpoint(input_ed.buf.path, ed_ev.toggle_breakpoint_line);
             wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("{} breakpoint at line {}", "Set" if added != 0 else "Removed", ed_ev.toggle_breakpoint_line));
         }
         if ed_ev.req_hover {
-            lsp.lsp_request_hover(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+            lsp.lsp_request_hover(&g_app.lsp_client, input_ed.buf.path, input_ed.caret.line, input_ed.caret.col, input_ed.id);
         }
         if ed_ev.req_definition {
-            request_definition();
+            request_definition(input_ed);
         }
         if ed_ev.req_completion {
-            lsp.lsp_request_completion(&g_app.lsp_client, g_app.ed.buf.path, g_app.ed.buf.cursor_line, g_app.ed.buf.cursor_col);
+            lsp.lsp_request_completion(&g_app.lsp_client, input_ed.buf.path, input_ed.caret.line, input_ed.caret.col, input_ed.id);
         }
         if ed_ev.buffer_saved {
-            if str.equal(g_app.ed.buf.path, settings.g_settings_path) {
+            if str.equal(input_ed.buf.path, settings.g_settings_path) {
                 settings.settings_load();
                 apply_live_settings();
                 theme.theme_load_font(settings.g_settings.font_path);
                 wm.wm_notify(&g_app.window_mgr, 1, "Saved & applied odit.json");
             } else {
-                txt := editor.buffer_to_string(&g_app.ed.buf, context.temp_allocator);
-                lsp.lsp_did_save(&g_app.lsp_client, g_app.ed.buf.path, txt);
-                wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Saved {}", g_app.ed.buf.path));
+                txt := editor.buffer_to_string(input_ed.buf, context.temp_allocator);
+                lsp.lsp_did_save(&g_app.lsp_client, input_ed.buf.path, txt);
+                wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Saved {}", input_ed.buf.path));
             }
         }
         if ed_ev.buffer_modified {
-            if !ed_ev.buffer_saved do lsp.lsp_mark_changed(&g_app.lsp_client);
+            editor.note_document_edit(input_ed);
+            if !ed_ev.buffer_saved do lsp.lsp_mark_changed(&g_app.lsp_client, input_ed.buf.path);
             payload := core.tprintf("{{\"path\":\"{}\",\"version\":{},\"saved\":{}}}",
-                g_app.ed.buf.path, g_app.ed.buf.version, "true" if ed_ev.buffer_saved else "false");
+                input_ed.buf.path, input_ed.buf.version, "true" if ed_ev.buffer_saved else "false");
             broadcast_event(.BufferModified, .BufferModified, payload);
         }
-        if ed_ev.cursor_moved {
+        if ed_ev.cursor_moved && input_ed == editor.g_active {
             g_app.lsp_client.hover_visible = false;
-            cur := editor.buffer_get_abi_cursor(&g_app.ed.buf);
+            cur := editor.buffer_get_abi_cursor(input_ed.buf, &input_ed.caret);
             broadcast_event(.CursorMoved, .CursorMoved, .{ cast([&] u8) &cur, sizeof abi.EditorCursor });
         }
 
@@ -1492,11 +1618,11 @@ main :: (args: [] cstr) {
             services.g_dbg.dirty = false;
             dbg_visual = true;
             if services.g_dbg.status == .Paused && services.g_dbg.current_line > 0 && services.g_dbg.source_path.count > 0 {
-                if !str.equal(services.g_dbg.source_path, g_app.ed.buf.path) {
+                if !str.equal(services.g_dbg.source_path, editor.g_active.buf.path) {
                     open_file_in_editor(services.g_dbg.source_path, cast(i32) services.g_dbg.current_line, 1);
                 } else {
-                    editor.buffer_set_cursor_1based(&g_app.ed.buf, cast(i32) services.g_dbg.current_line, 1);
-                    editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
+                    editor.buffer_set_cursor_1based(editor.g_active.buf, &editor.g_active.caret, cast(i32) services.g_dbg.current_line, 1);
+                    editor.editor_ensure_cursor_visible(editor.g_active, g_app.window_mgr.editor_content.h);
                 }
             }
             dbg_js := services.dbg_get_state_json(context.temp_allocator);
@@ -1512,12 +1638,12 @@ main :: (args: [] cstr) {
         must_present = false;
         if pointer_or_key_dirty(prev_mouse_x, prev_mouse_y) do visual = true;
         if wm.wm_is_busy(&g_app.window_mgr) do visual = true;
-        if g_app.ed.mouse_selecting && raylib.IsMouseButtonDown(.LEFT) do visual = true;
-        if editor_focused && ed_blink_before != blink_phase(g_app.ed.blink_timer) do visual = true;
+        if editor.g_active.mouse_selecting && raylib.IsMouseButtonDown(.LEFT) do visual = true;
+        if editor_focused && ed_blink_before != blink_phase(editor.g_active.blink_timer) do visual = true;
         if terminal_raw_active(overlay_now) && term_blink_before != terminal.term_blink_phase() do visual = true;
         if ui.ui_has_focused_input() && ui_blink_before != blink_phase(ui.g_ui.blink_timer) do visual = true;
         if hover_before != g_app.lsp_client.hover_visible || comp_before != g_app.lsp_client.comp_open do visual = true;
-        if scroll_x_before != g_app.ed.scroll_x || scroll_y_before != g_app.ed.scroll_y do visual = true;
+        if scroll_x_before != editor.g_active.scroll_x || scroll_y_before != editor.g_active.scroll_y do visual = true;
         if overlay_before != overlay_now do visual = true;
         if ed_ev.buffer_modified || ed_ev.buffer_saved || ed_ev.cursor_moved do visual = true;
         if ed_ev.req_hover || ed_ev.req_definition || ed_ev.req_completion do visual = true;
@@ -1550,14 +1676,14 @@ main :: (args: [] cstr) {
         };
         d_errs, d_warns := lsp.lsp_count_errors_warnings(&g_app.lsp_client);
 
-        // Draw top bar, splitter, status bar
+        // Draw splitters and the status bar
         chrome := wm.wm_draw_chrome(
             &g_app.window_mgr, screen_w, screen_h,
-            g_app.ed.buf.path,
-            editor.editor_mode_label(&g_app.ed),
-            cast(u32) (g_app.ed.buf.cursor_line + 1),
-            cast(u32) (g_app.ed.buf.cursor_col + 1),
-            g_app.ed.buf.dirty,
+            editor.g_active.buf.path,
+            editor.editor_mode_label(editor.g_active),
+            cast(u32) (editor.g_active.caret.line + 1),
+            cast(u32) (editor.g_active.caret.col + 1),
+            editor.g_active.buf.dirty,
             overlay_open,
             lsp_lbl, g_app.lsp_client.state == .Ready,
             d_errs, d_warns
@@ -1578,16 +1704,10 @@ main :: (args: [] cstr) {
             g_app.settings_view.open = true;
         }
 
-        // Draw Core Code Editor Pane (Left)
-        ed_title := core.tprintf("{}{}",
-            g_app.ed.buf.path if g_app.ed.buf.path.count > 0 else "untitled.onyx",
-            " *" if g_app.ed.buf.dirty else ""
-        );
-        wm.wm_draw_pane_frame(g_app.window_mgr.editor_rect, ed_title, g_app.window_mgr.focused_window_id == 0, false);
-        editor.editor_draw(&g_app.ed, g_app.window_mgr.editor_content, editor_focused, &g_app.lsp_client);
-
+        // The center editor is a MainArea plugin. It paints itself via editor_view_draw.
         // Prepare plugin UI frame input & render docked panes first, then z-sorted floating panes
-        capture_plugin_keys := !overlay_open && g_app.window_mgr.focused_window_id > 0 && !terminal_raw_active(overlay_open);
+        capture_plugin_keys := !overlay_open && g_app.window_mgr.focused_window_id > 0 &&
+            !terminal_raw_active(overlay_open) && !editor_focused;
         ui.ui_begin_frame(dt, capture_plugin_keys);
 
         mdown: u32 = 0;
@@ -1647,31 +1767,41 @@ main :: (args: [] cstr) {
         // Preview moves the caret while the overlay is open; closing it records
         // one jump back to where search started.
         find_was_open := g_app.find_overlay.open;
-        f_res := ui.find_update_and_draw(&g_app.find_overlay, &g_app.ed.buf, &g_app.lsp_client, screen_w, screen_h);
+        f_res := ui.find_update_and_draw(&g_app.find_overlay, editor.g_active.buf, &g_app.lsp_client, screen_w, screen_h);
         find_closed := find_was_open && !g_app.find_overlay.open;
         if f_res.jumped {
-            editor.buffer_set_cursor_1based(&g_app.ed.buf, f_res.line_1, f_res.col_1);
+            editor.buffer_set_cursor_1based(editor.g_active.buf, &editor.g_active.caret, f_res.line_1, f_res.col_1);
             if find_closed {
-                commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
+                commit_marked_jump(editor.nav_take_mark(&editor.g_nav.find_mark));
             }
             if f_res.sel_len > 0 {
-                editor.buffer_start_selection(&g_app.ed.buf);
-                g_app.ed.buf.cursor_col += f_res.sel_len;
-                editor.buffer_clamp_cursor(&g_app.ed.buf);
+                editor.buffer_start_selection(editor.g_active.buf, &editor.g_active.caret);
+                editor.g_active.caret.col += f_res.sel_len;
+                editor.buffer_clamp_cursor(editor.g_active.buf, &editor.g_active.caret);
             }
-            editor.editor_ensure_cursor_visible(&g_app.ed, g_app.window_mgr.editor_content.h);
-            editor.editor_ensure_cursor_visible_x(&g_app.ed, g_app.window_mgr.editor_content.w);
+            editor.editor_ensure_cursor_visible(editor.g_active, g_app.window_mgr.editor_content.h);
+            editor.editor_ensure_cursor_visible_x(editor.g_active, g_app.window_mgr.editor_content.w);
         }
         if find_closed && !f_res.jumped {
-            commit_marked_jump(editor.nav_take_mark(&g_app.ed.nav.find_mark));
+            commit_marked_jump(editor.nav_take_mark(&editor.g_nav.find_mark));
         }
 
         // Broadcast ActiveFileChanged if a WASM plugin opened a file via `editor_open_file`
         if plugin.g_host_ctx.file_opened_dirty {
             plugin.g_host_ctx.file_opened_dirty = false;
-            broadcast_event(.ActiveFileChanged, .ActiveFileChanged, g_app.ed.buf.path);
-            wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Opened {}", g_app.ed.buf.path));
+            broadcast_event(.ActiveFileChanged, .ActiveFileChanged, editor.g_active.buf.path);
+            wm.wm_notify(&g_app.window_mgr, 1, core.tprintf("Opened {}", editor.g_active.buf.path));
             must_present = true;
+        }
+        if plugin.g_host_ctx.edited_view != 0 {
+            v := editor.view_by_id(plugin.g_host_ctx.edited_view);
+            plugin.g_host_ctx.edited_view = 0;
+            if v != null && v.buf != null {
+                payload := core.tprintf("{{\"path\":\"{}\",\"version\":{},\"saved\":false}}", v.buf.path, v.buf.version);
+                broadcast_event(.BufferModified, .BufferModified, payload);
+                lsp.lsp_mark_changed(&g_app.lsp_client, v.buf.path);
+                must_present = true;
+            }
         }
 
         // Draw Settings modal overlay (if open)
@@ -1717,7 +1847,7 @@ main :: (args: [] cstr) {
             if fps < 1 do fps = 60;
             sleep_for := 1.0 / cast(f64) fps;
             sleep_for = min_f64(sleep_for, next_safety_tick - raylib.GetTime());
-            if editor_focused do sleep_for = min_f64(sleep_for, seconds_until_blink(g_app.ed.blink_timer));
+            if editor_focused do sleep_for = min_f64(sleep_for, seconds_until_blink(editor.g_active.blink_timer));
             if terminal_raw_active(overlay_now) do sleep_for = min_f64(sleep_for, seconds_until_blink(terminal.term_blink_timer()));
             if ui.ui_has_focused_input() do sleep_for = min_f64(sleep_for, seconds_until_blink(ui.g_ui.blink_timer));
             if g_app.window_mgr.toast_timer > 0.0f {

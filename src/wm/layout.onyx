@@ -4,7 +4,7 @@ package odit.wm
 // Onyx Editor ("odit") — Draggable, Dockable & Floating Window Manager
 // =============================================================================
 // Manages the multi-pane workspace:
-//   - Top IDE bar & bottom status bar
+//   - Bottom status bar
 //   - Core Code Editor in the center, surrounded by dynamic dock zones:
 //       * LeftSide  (vertical stack, resizable left splitter)
 //       * RightGrid (1-col or 2-col tiled grid, resizable right splitter)
@@ -12,6 +12,7 @@ package odit.wm
 //       * Floating  (free-moving, z-ordered, resizable overlay windows)
 //   - Title-bar drag-and-drop:
 //       * Drag near Left / Right / Bottom edge -> dock into that zone
+//       * Drag onto the empty center column    -> dock into MainArea
 //       * Drag onto another docked pane        -> swap slots & order
 //       * Drag into open center area           -> detach into a Floating window
 //       * Header `[ ]` / `v` button            -> quick toggle Float <-> Dock
@@ -34,6 +35,7 @@ DockZone :: enum (u32) {
     LeftSide  :: 1;
     Bottom    :: 2;
     Floating  :: 3;
+    MainArea  :: 4; // Center column. The editor plugin lives here.
 }
 
 SplitterKind :: enum (u32) {
@@ -50,6 +52,7 @@ DropKind :: enum (u32) {
     DockBottom :: 3;
     SwapPane   :: 4;
     FloatFree  :: 5;
+    DockCenter :: 6;
 }
 
 SavedPaneLayout :: struct {
@@ -126,7 +129,7 @@ WindowManager :: struct {
     resize_orig_h:     f32;
 
     // Focus & z-order
-    focused_window_id: u32;  // 0 = main code editor, >0 = plugin window_id
+    focused_window_id: u32;  // 0 = no pane, >0 = plugin window_id
     next_window_id:    u32;
     next_z_order:      u32;
 
@@ -153,7 +156,6 @@ ChromeActions :: struct {
     open_settings: bool;
 }
 
-top_bar_h    :: () -> f32 { return 30.0f * settings.g_settings.ui_scale; }
 status_bar_h :: () -> f32 { return 26.0f * settings.g_settings.ui_scale; }
 header_h     :: () -> f32 { return 28.0f * settings.g_settings.ui_scale; }
 SPLITTER_W   :: 5.0f
@@ -215,6 +217,7 @@ to_valid_zone :: (raw: u32) -> DockZone {
         case 1 => .LeftSide;
         case 2 => .Bottom;
         case 3 => .Floating;
+        case 4 => .MainArea;
         case _ => .RightGrid;
     };
 }
@@ -423,11 +426,20 @@ wm_set_pane_dock :: (wm: &WindowManager, window_id: u32, zone: DockZone) -> bool
         if p.dock_zone != .Floating do return wm_toggle_float(wm, window_id);
         return true;
     }
+    // Only one pane owns the center. Dropping or docking here trades with it.
+    if zone == .MainArea {
+        for &other in wm.panes {
+            if other.alive && other.window_id != window_id && other.dock_zone == .MainArea {
+                return wm_swap_panes(wm, window_id, other.window_id);
+            }
+        }
+    }
     p.dock_zone      = zone;
     p.last_dock_zone = zone;
     zname := switch zone {
         case .LeftSide  => "Left";
         case .Bottom    => "Bottom";
+        case .MainArea  => "Center";
         case _          => "Right";
     };
     wm_notify(wm, 1, core.tprintf("Docked '{}' -> {}", p.title, zname));
@@ -466,23 +478,16 @@ wm_cycle_focus :: (wm: &WindowManager) {
         wm.focused_window_id = 0;
         return;
     }
-    if wm.focused_window_id == 0 {
-        wm.focused_window_id = wm.panes[0].window_id;
-        wm_bring_to_front(wm, wm.focused_window_id);
-        return;
-    }
+    start := 0;
     for i in 0 .. wm.panes.count {
         if wm.panes[i].window_id == wm.focused_window_id {
-            if i + 1 < wm.panes.count {
-                wm.focused_window_id = wm.panes[i + 1].window_id;
-                wm_bring_to_front(wm, wm.focused_window_id);
-            } else {
-                wm.focused_window_id = 0;
-            }
-            return;
+            start = i + 1;
+            break;
         }
     }
-    wm.focused_window_id = 0;
+    if start >= wm.panes.count do start = 0;
+    wm.focused_window_id = wm.panes[start].window_id;
+    wm_bring_to_front(wm, wm.focused_window_id);
 }
 
 /// Returns pane indices in ascending `z_order` for floating panes (draw order: back-to-front).
@@ -542,14 +547,13 @@ wm_content_pane_at :: (wm: &WindowManager, px, py: f32) -> u32 {
 wm_compute_rects :: (wm: &WindowManager, screen_w, screen_h: f32) {
     clamp_ratios(wm);
 
-    tb_h := top_bar_h();
     sb_h := status_bar_h();
     hd_h := header_h();
 
     work_x: f32 = PANE_GAP;
-    work_y: f32 = tb_h + PANE_GAP;
+    work_y: f32 = PANE_GAP;
     work_w: f32 = screen_w - PANE_GAP * 2.0f;
-    work_h: f32 = screen_h - tb_h - sb_h - PANE_GAP * 2.0f;
+    work_h: f32 = screen_h - sb_h - PANE_GAP * 2.0f;
     if work_w < 240.0f do work_w = 240.0f;
     if work_h < 140.0f do work_h = 140.0f;
     wm.work_rect = .{ work_x, work_y, work_w, work_h };
@@ -557,6 +561,7 @@ wm_compute_rects :: (wm: &WindowManager, screen_w, screen_h: f32) {
     left_idxs   := make([..] i32, 4, context.temp_allocator);
     right_idxs  := make([..] i32, 8, context.temp_allocator);
     bottom_idxs := make([..] i32, 4, context.temp_allocator);
+    main_idx: i32 = -1;
 
     for i in 0 .. wm.panes.count {
         if !wm.panes[i].alive do continue;
@@ -564,6 +569,9 @@ wm_compute_rects :: (wm: &WindowManager, screen_w, screen_h: f32) {
             case .LeftSide  do left_idxs   << i;
             case .RightGrid do right_idxs  << i;
             case .Bottom    do bottom_idxs << i;
+            case .MainArea {
+                if main_idx < 0 do main_idx = i;
+            }
             case .Floating  {}
         }
     }
@@ -668,6 +676,12 @@ wm_compute_rects :: (wm: &WindowManager, screen_w, screen_h: f32) {
         wm.editor_content = .{ center_x + 1.0f, work_y + hd_h, center_w - 2.0f, work_h - hd_h - 1.0f };
     }
 
+    // The center column is a normal pane when an editor plugin is docked there.
+    if main_idx >= 0 {
+        wm.panes[main_idx].rect         = wm.editor_rect;
+        wm.panes[main_idx].content_rect = wm.editor_content;
+    }
+
     // 4. Floating windows (clamped safely inside viewport)
     for &p in wm.panes {
         if !p.alive || p.dock_zone != .Floating do continue;
@@ -720,7 +734,24 @@ compute_drop_target :: (wm: &WindowManager, drag_wid: u32, mx, my: f32) {
         return;
     }
 
-    // 2. Hovering over another docked pane -> Swap slots
+    // 2. Empty center column. Swapping needs a pane already docked there, so once
+    //    the center is vacated the only way back is this drop.
+    if p.dock_zone != .MainArea && hit_rect(mx, my, wm.editor_rect) {
+        occupied := false;
+        for &other in wm.panes {
+            if other.alive && other.dock_zone == .MainArea {
+                occupied = true;
+                break;
+            }
+        }
+        if !occupied {
+            wm.drop_kind    = .DockCenter;
+            wm.drop_preview = wm.editor_rect;
+            return;
+        }
+    }
+
+    // 3. Hovering over another docked pane -> Swap slots
     //    (For an already-floating window, only trigger swap over the docked pane's
     //     title bar so you can freely position floating windows anywhere over the workspace!)
     hd_h := header_h();
@@ -740,7 +771,7 @@ compute_drop_target :: (wm: &WindowManager, drag_wid: u32, mx, my: f32) {
         }
     }
 
-    // 3. Dragging a docked pane into open center area -> Float
+    // 4. Dragging a docked pane into open center area -> Float
     if p.dock_zone != .Floating {
         fw := p.rect.w if (p.rect.w >= 320.0f && p.rect.w <= 640.0f) else 460.0f;
         fh := p.rect.h if (p.rect.h >= 240.0f && p.rect.h <= 520.0f) else 380.0f;
@@ -895,6 +926,7 @@ wm_update_layout :: (wm: &WindowManager, screen_w, screen_h, dt: f32, block_mous
                     case .DockLeft   do wm_set_pane_dock(wm, drag_wid, .LeftSide);
                     case .DockRight  do wm_set_pane_dock(wm, drag_wid, .RightGrid);
                     case .DockBottom do wm_set_pane_dock(wm, drag_wid, .Bottom);
+                    case .DockCenter do wm_set_pane_dock(wm, drag_wid, .MainArea);
                     case .SwapPane   do wm_swap_panes(wm, drag_wid, wm.drop_target_wid);
                     case .FloatFree {
                         if p := wm_find_pane(wm, drag_wid); p != null {
@@ -1008,10 +1040,6 @@ wm_update_layout :: (wm: &WindowManager, screen_w, screen_h, dt: f32, block_mous
             }
         }
 
-        // 4d. Main code editor
-        if hit_rect(mpos.x, mpos.y, wm.editor_rect) {
-            wm.focused_window_id = 0;
-        }
     }
 
     return 0;
@@ -1026,20 +1054,9 @@ wm_draw_chrome :: (
 ) -> ChromeActions {
     actions: ChromeActions;
     s := settings.g_settings.ui_scale;
-    tb_h := top_bar_h();
     sb_h := status_bar_h();
     fs_sm := 12.5f * s;
     fs_md := 13.5f * s;
-
-    // Top IDE Header Bar
-    theme.draw_rect(0, 0, screen_w, tb_h, theme.get_color(.BgHeader));
-    raylib.DrawLine(0, cast(i32) tb_h - 1, cast(i32) screen_w, cast(i32) tb_h - 1, theme.get_rl(.Border));
-
-    badge_w := 50.0f * s;
-    badge_h := tb_h - 8.0f;
-    theme.draw_rect(8.0f, 4.0f, badge_w, badge_h, theme.get_color(.Accent), 4.0f);
-    theme.draw_text(8.0f + 7.0f * s, (tb_h - fs_md) * 0.5f, "ODIT", fs_md, 0x11111BFF);
-    theme.draw_text(16.0f + badge_w, (tb_h - fs_md) * 0.5f, "Onyx Modular WASM IDE", fs_md, theme.get_color(.TextSecondary));
 
     // Active splitter handle lines
     wy := wm.work_rect.y;
@@ -1219,6 +1236,7 @@ wm_draw_drag_overlay :: (wm: &WindowManager) {
         case .DockLeft   do label = "Dock Left Sidebar";
         case .DockRight  do label = "Dock Right Grid";
         case .DockBottom do label = "Dock Bottom Strip";
+        case .DockCenter do label = "Dock Center";
         case .FloatFree  do label = "Release to Float Window";
         case .SwapPane {
             if tp := wm_find_pane(wm, wm.drop_target_wid); tp != null {

@@ -104,6 +104,9 @@ DockSlot :: enum (u32) {
     MainArea  :: 4; // Center/main tabbed area
 }
 
+// editor_view_create flag. Primary views are the target of legacy editor_* calls.
+VIEW_FLAG_PRIMARY :: 1;
+
 // -----------------------------------------------------------------------------
 // 4. Event Subscription & Delivery
 // -----------------------------------------------------------------------------
@@ -549,6 +552,23 @@ DebugState :: struct {
         term_paste        :: (handle: u32, text_ptr: u32, text_len: u32) -> i32 ---
         term_draw         :: (handle: u32, x: f32, y: f32, w: f32, h: f32) -> void ---
         term_title        :: (handle: u32, out_ptr: u32, out_cap: u32) -> i32 ---
+
+        // ---- G. Editor documents and views. The host owns the text; plugins draw views. ----
+
+        editor_doc_open          :: (path_ptr: u32, path_len: u32) -> u32 ---
+        editor_doc_close         :: (doc_id: u32, force: u32) -> i32 ---
+        editor_list_docs         :: (out_ptr: u32, out_cap: u32) -> i32 ---
+        editor_doc_path          :: (doc_id: u32, out_ptr: u32, out_cap: u32) -> i32 ---
+        editor_doc_dirty         :: (doc_id: u32) -> u32 ---
+        editor_view_create       :: (doc_id: u32, flags: u32) -> u32 ---
+        editor_view_destroy      :: (view_id: u32) -> void ---
+        editor_view_bind         :: (view_id: u32, doc_id: u32) -> i32 ---
+        editor_view_doc          :: (view_id: u32) -> u32 ---
+        editor_view_draw         :: (view_id: u32, x: f32, y: f32, w: f32, h: f32) -> void ---
+        editor_set_key_mode      :: (view_id: u32) -> void ---
+        editor_view_get_cursor   :: (view_id: u32, out_ptr: u32) -> i32 ---
+        editor_view_set_cursor   :: (view_id: u32, line: i32, col: i32) -> void ---
+        editor_register_opener   :: () -> void ---
     }
 
 }

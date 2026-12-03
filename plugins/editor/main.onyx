@@ -1,0 +1,198 @@
+// =============================================================================
+// ODIT Plugin: Editor (`build/plugins/editor.wasm`)
+// =============================================================================
+// Tabs and chrome only. Documents, carets, and painting live in the host.
+// This plugin owns DockSlot.MainArea and is the registered file opener.
+
+#load "../../abi/abi.onyx"
+#load "../../sdk/plugin_sdk.onyx"
+
+use core { tprintf }
+use odit.abi
+use odit.sdk
+
+MAX_TABS :: 32
+
+Tab :: struct {
+    view: u32;
+    doc:  u32;
+}
+
+@sdk.Plugin.{
+    id             = "odit.editor",
+    title          = "Editor",
+    version        = "0.1.0",
+    default_slot   = 4,
+    default_width  = 900.0f,
+    default_height = 700.0f,
+    event_mask     = 64,
+    allow_multiple = false,
+}
+EditorPlugin :: struct {
+    tabs:   [MAX_TABS] Tab;
+    count:  i32;
+    active: i32;
+}
+
+g_editor: &EditorPlugin;
+
+base_name :: (path: str) -> str {
+    if path.count == 0 do return "untitled";
+    slash := -1;
+    for i in 0 .. path.count {
+        if path[i] == '/' do slash = i;
+    }
+    if slash < 0 || slash + 1 >= path.count do return path;
+    return path[slash + 1 .. path.count];
+}
+
+tab_label :: (doc: u32) -> str {
+    return base_name(sdk.editor_doc_path(doc));
+}
+
+add_tab :: (self: &EditorPlugin, doc: u32) -> bool {
+    if doc == 0 || self.count >= MAX_TABS do return false;
+    view := sdk.editor_view_create(doc, true);
+    if view == 0 do return false;
+    self.tabs[self.count] = Tab.{ view = view, doc = doc };
+    self.active = self.count;
+    self.count += 1;
+    return true;
+}
+
+find_doc :: (self: &EditorPlugin, doc: u32) -> i32 {
+    i := 0;
+    while i < self.count {
+        if self.tabs[i].doc == doc do return i;
+        i += 1;
+    }
+    return -1;
+}
+
+close_tab :: (self: &EditorPlugin, idx: i32) {
+    if idx < 0 || idx >= self.count do return;
+    if self.count <= 1 do return;
+    sdk.editor_view_destroy(self.tabs[idx].view);
+    i := idx;
+    while i + 1 < self.count {
+        self.tabs[i] = self.tabs[i + 1];
+        i += 1;
+    }
+    self.count -= 1;
+    if self.active > idx do self.active -= 1;
+    if self.active >= self.count do self.active = self.count - 1;
+    if self.active < 0 do self.active = 0;
+}
+
+new_untitled :: (self: &EditorPlugin) -> bool {
+    doc := sdk.editor_doc_open("");
+    return add_tab(self, doc);
+}
+
+// Host calls this from editor_open_file. It must not call editor_open_file again.
+#export "odit_on_editor_reveal" odit_on_editor_reveal
+odit_on_editor_reveal :: (doc: u32, line: i32, col: i32) {
+    self := g_editor;
+    if self == null || doc == 0 do return;
+    idx := find_doc(self, doc);
+    if idx < 0 {
+        if !add_tab(self, doc) do return;
+        idx = self.active;
+    }
+    self.active = idx;
+    view := self.tabs[idx].view;
+    if line > 0 {
+        c := col;
+        if c <= 0 do c = 1;
+        sdk.editor_view_set_cursor(view, line, c);
+    }
+    sdk.editor_set_key_mode(view);
+}
+
+@sdk.PluginInit
+init :: (self: &EditorPlugin, window_id: u32) -> i32 {
+    g_editor = self;
+    self.count = 0;
+    self.active = 0;
+    ids: [48] u32;
+    n := sdk.editor_list_docs(ids[0 .. 48]);
+    if n > 48 do n = 48;
+    i := 0;
+    while i < n {
+        add_tab(self, ids[i]);
+        i += 1;
+    }
+    if self.count == 0 do new_untitled(self);
+    self.active = 0;
+    sdk.register_command("editor.new_tab", "Editor: New Tab", "");
+    sdk.register_command("editor.close_tab", "Editor: Close Tab", "");
+    sdk.editor_register_opener();
+    if self.count > 0 do sdk.editor_set_key_mode(self.tabs[0].view);
+    return 0;
+}
+
+@sdk.PluginShutdown
+shutdown :: (self: &EditorPlugin, window_id: u32) {
+    i := 0;
+    while i < self.count {
+        sdk.editor_view_destroy(self.tabs[i].view);
+        i += 1;
+    }
+    self.count = 0;
+    if g_editor == self do g_editor = null;
+}
+
+@sdk.PluginEvent
+on_event :: (self: &EditorPlugin, window_id: u32, event: sdk.Event) {
+    switch event {
+        case .Command as cmd {
+            if cmd == "editor.new_tab" do new_untitled(self);
+            elseif cmd == "editor.close_tab" do close_tab(self, self.active);
+        }
+        case _ {}
+    }
+}
+
+@sdk.PluginRender
+render :: (self: &EditorPlugin, window_id: u32, ctx: &abi.FrameContext) {
+    focused := (ctx.flags & abi.FRAME_FLAG_FOCUSED) != 0;
+
+    active := self.active;
+    if active < 0 || active >= self.count do active = 0;
+    self.active = active;
+
+    view: u32 = 0;
+    if self.count > 0 do view = self.tabs[active].view;
+    if focused && view != 0 do sdk.editor_set_key_mode(view);
+    else do sdk.editor_set_key_mode(0);
+
+    items: [MAX_TABS] sdk.TabItem;
+    i := 0;
+    while i < self.count {
+        doc := self.tabs[i].doc;
+        items[i] = .{
+            label    = tab_label(doc),
+            dirty    = sdk.editor_doc_dirty(doc),
+            closable = self.count > 1,
+        };
+        i += 1;
+    }
+    click := (ctx.flags & abi.FRAME_FLAG_HOVERED) != 0 &&
+        (ctx.mouse_pressed & cast(u32) abi.MouseButton.Left) != 0;
+    bar := sdk.tab_bar(ctx.width, items[0 .. self.count], self.active, ctx.mouse_x, ctx.mouse_y, click, focused);
+    if bar.add do new_untitled(self);
+    elseif bar.close >= 0 do close_tab(self, bar.close);
+    elseif bar.select >= 0 do self.active = bar.select;
+
+    grid_y := sdk.TAB_BAR_H;
+    grid_h := ctx.height - grid_y;
+    if grid_h < 1.0 do grid_h = 1.0;
+    if self.count > 0 && self.active >= 0 && self.active < self.count {
+        sdk.editor_view_draw(self.tabs[self.active].view, 0.0f, grid_y, ctx.width, grid_h);
+        name := tab_label(self.tabs[self.active].doc);
+        if sdk.editor_doc_dirty(self.tabs[self.active].doc) do name = tprintf("{} *", name);
+        sdk.set_title(name);
+    } else {
+        sdk.set_title("Editor");
+    }
+}

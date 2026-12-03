@@ -67,31 +67,32 @@ use odit.services
 @test.it.{"TextBuffer insert, newline, backspace, and undo round-trip"}
 (t: &test.T) {
     buf: editor.TextBuffer;
+    caret: editor.Caret;
     editor.buffer_init(&buf);
-    editor.buffer_set_text(&buf, "hello");
+    editor.buffer_set_text(&buf, &caret, "hello");
     t->expect_eq(buf.lines.count, 1);
 
-    editor.buffer_set_cursor_1based(&buf, 1, 6);
-    editor.buffer_push_undo(&buf);
-    editor.buffer_insert_char(&buf, '!');
-    editor.buffer_insert_newline(&buf);
-    editor.buffer_insert_char(&buf, 'x');
+    editor.buffer_set_cursor_1based(&buf, &caret, 1, 6);
+    editor.buffer_push_undo(&buf, &caret);
+    editor.buffer_insert_char(&buf, &caret, '!');
+    editor.buffer_insert_newline(&buf, &caret);
+    editor.buffer_insert_char(&buf, &caret, 'x');
     t->expect_eq(buf.lines.count, 2);
     t->expect_true(buf.dirty);
 
     txt := editor.buffer_to_string(&buf, context.temp_allocator);
     t->expect_eq(txt, "hello!\nx");
 
-    editor.buffer_backspace(&buf);
-    editor.buffer_backspace(&buf);
+    editor.buffer_backspace(&buf, &caret);
+    editor.buffer_backspace(&buf, &caret);
     t->expect_eq(buf.lines.count, 1);
 
     // 3 undo snapshots were recorded: backspace line-join, insert_newline, and manual push
-    t->expect_true(editor.buffer_undo(&buf));
+    t->expect_true(editor.buffer_undo(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "hello!\n");
-    t->expect_true(editor.buffer_undo(&buf));
+    t->expect_true(editor.buffer_undo(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "hello!");
-    t->expect_true(editor.buffer_undo(&buf));
+    t->expect_true(editor.buffer_undo(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "hello");
 }
 
@@ -113,24 +114,25 @@ use odit.services
 @test.it.{"TextBuffer selection, copy, cut, and multi-line paste round-trip"}
 (t: &test.T) {
     buf: editor.TextBuffer;
+    caret: editor.Caret;
     editor.buffer_init(&buf);
-    editor.buffer_set_text(&buf, "alpha\nbeta\ngamma");
+    editor.buffer_set_text(&buf, &caret, "alpha\nbeta\ngamma");
 
     // Select "pha\nbe" (line 0 col 2 .. line 1 col 2)
-    buf.cursor_line = 0; buf.cursor_col = 2;
-    editor.buffer_start_selection(&buf);
-    buf.cursor_line = 1; buf.cursor_col = 2;
+    caret.line = 0; caret.col = 2;
+    editor.buffer_start_selection(&buf, &caret);
+    caret.line = 1; caret.col = 2;
 
-    sel := editor.buffer_get_selected_text(&buf, context.temp_allocator);
+    sel := editor.buffer_get_selected_text(&buf, &caret, context.temp_allocator);
     t->expect_eq(sel, "pha\nbe");
 
     // Replace selection via multi-line paste
-    editor.buffer_insert_text(&buf, "X\nY");
+    editor.buffer_insert_text(&buf, &caret, "X\nY");
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "alX\nYta\ngamma");
 
     // Select all & delete
-    editor.buffer_select_all(&buf);
-    t->expect_true(editor.buffer_delete_selection(&buf));
+    editor.buffer_select_all(&buf, &caret);
+    t->expect_true(editor.buffer_delete_selection(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "");
 }
 
@@ -254,6 +256,12 @@ use odit.services
     t->expect_eq(hit_ed, cast(u32) 0);
     hit_p1 := wm.wm_content_pane_at(&mgr, p1.content_rect.x + 10.0f, p1.content_rect.y + 10.0f);
     t->expect_eq(hit_p1, w1);
+
+    w_ed := wm.wm_add_pane(&mgr, 3, "odit.editor", "Editor", 0, "build/plugins/editor.wasm", 4);
+    wm.wm_compute_rects(&mgr, 1440.0f, 900.0f);
+    t->expect_true(mgr.editor_rect.w > 400.0f);
+    hit_main := wm.wm_content_pane_at(&mgr, mgr.editor_content.x + 20.0f, mgr.editor_content.y + 20.0f);
+    t->expect_eq(hit_main, w_ed);
 }
 
 @test.tag.{"wm"}
@@ -593,138 +601,141 @@ main :: () {
 @test.it.{"Normal mode buffer primitives: undo/redo, word delete, move/dup lines, comments, indent"}
 (t: &test.T) {
     buf: editor.TextBuffer;
+    caret: editor.Caret;
     editor.buffer_init(&buf);
-    editor.buffer_set_text(&buf, "foo_bar baz\nsecond line\nthird line");
+    editor.buffer_set_text(&buf, &caret, "foo_bar baz\nsecond line\nthird line");
 
     // Word jump & delete word forward/backward
-    buf.cursor_line = 0; buf.cursor_col = 0;
-    editor.buffer_move_word_right_cua(&buf);
-    t->expect_eq(buf.cursor_col, 7); // end of foo_bar
-    editor.buffer_delete_word_backward(&buf);
+    caret.line = 0; caret.col = 0;
+    editor.buffer_move_word_right_cua(&buf, &caret);
+    t->expect_eq(caret.col, 7); // end of foo_bar
+    editor.buffer_delete_word_backward(&buf, &caret);
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), " baz\nsecond line\nthird line");
 
     // Undo and Redo round-trip
-    t->expect_true(editor.buffer_undo(&buf));
+    t->expect_true(editor.buffer_undo(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "foo_bar baz\nsecond line\nthird line");
-    t->expect_true(editor.buffer_redo(&buf));
+    t->expect_true(editor.buffer_redo(&buf, &caret));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), " baz\nsecond line\nthird line");
-    t->expect_true(editor.buffer_undo(&buf));
+    t->expect_true(editor.buffer_undo(&buf, &caret));
 
     // Move line down & up
-    buf.cursor_line = 0;
-    t->expect_true(editor.buffer_move_lines_down(&buf, 0, 0));
+    caret.line = 0;
+    t->expect_true(editor.buffer_move_lines_down(&buf, &caret, 0, 0));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "second line\nfoo_bar baz\nthird line");
-    t->expect_true(editor.buffer_move_lines_up(&buf, 1, 1));
+    t->expect_true(editor.buffer_move_lines_up(&buf, &caret, 1, 1));
     t->expect_eq(editor.buffer_to_string(&buf, context.temp_allocator), "foo_bar baz\nsecond line\nthird line");
 
     // Duplicate & toggle comment
-    editor.buffer_duplicate_lines(&buf, 0, 0);
+    editor.buffer_duplicate_lines(&buf, &caret, 0, 0);
     t->expect_eq(buf.lines.count, 4);
-    editor.buffer_toggle_comment_lines(&buf, 0, 1);
+    editor.buffer_toggle_comment_lines(&buf, &caret, 0, 1);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "// foo_bar baz");
     t->expect_eq(str.{ buf.lines[1].data, buf.lines[1].count }, "// foo_bar baz");
-    editor.buffer_toggle_comment_lines(&buf, 0, 1);
+    editor.buffer_toggle_comment_lines(&buf, &caret, 0, 1);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "foo_bar baz");
 }
 
 @test.tag.{"editor"}
 @test.it.{"Vim motions: counts, operators, text objects, find-char, visual, yank/paste, undo/redo"}
 (t: &test.T) {
-    feed :: (m: &editor.MotionState, b: &editor.TextBuffer, keys: str) {
+    feed :: (m: &editor.MotionState, b: &editor.TextBuffer, caret: &editor.Caret, keys: str) {
         for i in 0 .. keys.count {
-            editor.motion_handle_char(m, b, keys[i], "", 4, true);
+            editor.motion_handle_char(m, b, caret, keys[i], "", 4, true);
         }
     };
 
     buf: editor.TextBuffer;
+    caret: editor.Caret;
     editor.buffer_init(&buf);
-    editor.buffer_set_text(&buf, "fn(alpha, beta)\n    hello world\nlast line");
+    editor.buffer_set_text(&buf, &caret, "fn(alpha, beta)\n    hello world\nlast line");
 
     m: editor.MotionState;
     editor.motion_init(&m, .Vim);
     t->expect_eq(editor.motion_status_label(&m, context.temp_allocator), "VIM NOR");
 
     // `f(` then `%` jumps to matching `)`
-    feed(&m, &buf, "f(");
-    t->expect_eq(buf.cursor_col, 2);
-    feed(&m, &buf, "%");
-    t->expect_eq(buf.cursor_col, 14);
+    feed(&m, &buf, &caret, "f(");
+    t->expect_eq(caret.col, 2);
+    feed(&m, &buf, &caret, "%");
+    t->expect_eq(caret.col, 14);
 
     // `ci(` deletes inside parens and enters Insert mode
-    feed(&m, &buf, "h");
-    feed(&m, &buf, "ci(");
+    feed(&m, &buf, &caret, "h");
+    feed(&m, &buf, &caret, "ci(");
     t->expect_eq(cast(u32) m.mode, cast(u32) editor.EditMode.Insert);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "fn()");
-    editor.motion_handle_escape(&m, &buf);
+    editor.motion_handle_escape(&m, &buf, &caret);
     t->expect_eq(cast(u32) m.mode, cast(u32) editor.EditMode.Normal);
 
     // `u` restores, `Ctrl+R` redoes, `u` restores again
-    feed(&m, &buf, "u");
+    feed(&m, &buf, &caret, "u");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "fn(alpha, beta)");
-    editor.motion_handle_ctrl_key(&m, &buf, 'r', 20);
+    editor.motion_handle_ctrl_key(&m, &buf, &caret, 'r', 20);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "fn()");
-    feed(&m, &buf, "u");
+    feed(&m, &buf, &caret, "u");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "fn(alpha, beta)");
 
     // `j^` moves to line 1 first non-ws, `diw` deletes `hello`
-    feed(&m, &buf, "j^");
-    t->expect_eq(buf.cursor_line, 1);
-    t->expect_eq(buf.cursor_col, 4);
-    feed(&m, &buf, "diw");
+    feed(&m, &buf, &caret, "j^");
+    t->expect_eq(caret.line, 1);
+    t->expect_eq(caret.col, 4);
+    feed(&m, &buf, &caret, "diw");
     t->expect_eq(str.{ buf.lines[1].data, buf.lines[1].count }, "     world");
 
     // `yy` + `p` duplicates line below, `2dd` deletes 2 lines
-    feed(&m, &buf, "yyp");
+    feed(&m, &buf, &caret, "yyp");
     t->expect_eq(buf.lines.count, 4);
-    feed(&m, &buf, "k2dd");
+    feed(&m, &buf, &caret, "k2dd");
     t->expect_eq(buf.lines.count, 2);
 
     // Visual mode `v` + `e` + `~` toggles case of word
-    feed(&m, &buf, "gg0ve~");
+    feed(&m, &buf, &caret, "gg0ve~");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "FN(alpha, beta)");
 }
 
 @test.tag.{"editor"}
 @test.it.{"Helix motions: selection-first words, x lines, g-goto, m-match text objects, u/U undo/redo"}
 (t: &test.T) {
-    feed :: (m: &editor.MotionState, b: &editor.TextBuffer, keys: str) {
+    feed :: (m: &editor.MotionState, b: &editor.TextBuffer, caret: &editor.Caret, keys: str) {
         for i in 0 .. keys.count {
-            editor.motion_handle_char(m, b, keys[i], "", 4, true);
+            editor.motion_handle_char(m, b, caret, keys[i], "", 4, true);
         }
     };
 
     buf: editor.TextBuffer;
+    caret: editor.Caret;
     editor.buffer_init(&buf);
-    editor.buffer_set_text(&buf, "one two three\ncall(\"hello\")\nend line");
+    editor.buffer_set_text(&buf, &caret, "one two three\ncall(\"hello\")\nend line");
 
     m: editor.MotionState;
     editor.motion_init(&m, .Helix);
     t->expect_eq(editor.motion_status_label(&m, context.temp_allocator), "HX NOR");
 
     // Selection-first `w` selects "one ", then `d` deletes it
-    feed(&m, &buf, "wd");
+    feed(&m, &buf, &caret, "wd");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "two three");
 
     // `u` undo and `U` redo
-    feed(&m, &buf, "u");
+    feed(&m, &buf, &caret, "u");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "one two three");
-    feed(&m, &buf, "U");
+    feed(&m, &buf, &caret, "U");
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "two three");
 
     // Goto `jgh` -> line 1 col 0, `f"` -> find quote, `mi"` selects "hello" inside quotes, `c` changes it
-    feed(&m, &buf, "jghf\"");
-    feed(&m, &buf, "mi\"c");
+    feed(&m, &buf, &caret, "jghf\"");
+    feed(&m, &buf, &caret, "mi\"c");
     t->expect_eq(cast(u32) m.mode, cast(u32) editor.EditMode.Insert);
     t->expect_eq(str.{ buf.lines[1].data, buf.lines[1].count }, "call(\"\")");
-    editor.motion_handle_escape(&m, &buf);
+    editor.motion_handle_escape(&m, &buf, &caret);
 
     // `x` selects line 1, `x` again extends to line 2, `d` deletes both lines
-    feed(&m, &buf, "xxd");
+    feed(&m, &buf, &caret, "xxd");
     t->expect_eq(buf.lines.count, 1);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "two three");
 
     // Helix `Ctrl+C` toggles line comment
-    editor.motion_handle_ctrl_key(&m, &buf, 'c', 20);
+    editor.motion_handle_ctrl_key(&m, &buf, &caret, 'c', 20);
     t->expect_eq(str.{ buf.lines[0].data, buf.lines[0].count }, "// two three");
 }
 

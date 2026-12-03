@@ -349,6 +349,22 @@ static const HostOpSpec g_host_ops[] = {
     { "term_draw",                  106 },
     { "term_title",                 107 },
 
+    // G. Editor documents and views
+    { "editor_doc_open",            110 },
+    { "editor_doc_close",           111 },
+    { "editor_list_docs",           112 },
+    { "editor_doc_path",            113 },
+    { "editor_doc_dirty",           114 },
+    { "editor_view_create",         115 },
+    { "editor_view_destroy",        116 },
+    { "editor_view_bind",           117 },
+    { "editor_view_doc",            118 },
+    { "editor_view_draw",           119 },
+    { "editor_set_key_mode",        120 },
+    { "editor_view_get_cursor",     121 },
+    { "editor_view_set_cursor",     122 },
+    { "editor_register_opener",     123 },
+
     { NULL, 0 }
 };
 
@@ -392,6 +408,7 @@ typedef struct {
     wasm_func_t *fn_shutdown;
     wasm_func_t *fn_event;
     wasm_func_t *fn_render;
+    wasm_func_t *fn_editor_reveal;
 
     // Import environments to free on unload
     ImportEnv **import_envs;
@@ -713,6 +730,7 @@ ONYX_DEF(wasm_plugin_load, (PTR, INT), (INT)) {
             else if (name_eq(ename, "odit_plugin_shutdown")) slot->fn_shutdown    = f;
             else if (name_eq(ename, "odit_plugin_event"))    slot->fn_event       = f;
             else if (name_eq(ename, "odit_plugin_render"))   slot->fn_render      = f;
+            else if (name_eq(ename, "odit_on_editor_reveal")) slot->fn_editor_reveal = f;
         }
     }
     g_wasmer.exporttype_vec_delete(&export_types);
@@ -902,6 +920,28 @@ ONYX_DEF(wasm_plugin_render, (INT, INT, INT), ()) {
     wasm_val_vec_t res_vec  = WASM_EMPTY_VEC;
     wasm_trap_t *trap = g_wasmer.func_call(slot->fn_render, &args_vec, &res_vec);
     if (trap) log_wasmer_trap("odit_plugin_render", trap);
+    return NULL;
+}
+
+// wasm_plugin_editor_reveal(handle, doc, line, col) -> 1 when the export ran
+ONYX_DEF(wasm_plugin_editor_reveal, (INT, INT, INT, INT), (INT)) {
+    set_error("");
+    results->data[0] = WASM_I32_VAL(0);
+    PluginSlot *slot = get_slot((uint32_t)params->data[0].of.i32);
+    if (!slot || !slot->fn_editor_reveal) return NULL;
+    wasm_val_t args[3] = {
+        WASM_I32_VAL(params->data[1].of.i32),
+        WASM_I32_VAL(params->data[2].of.i32),
+        WASM_I32_VAL(params->data[3].of.i32)
+    };
+    wasm_val_vec_t args_vec = WASM_ARRAY_VEC(args);
+    wasm_val_vec_t res_vec  = WASM_EMPTY_VEC;
+    wasm_trap_t *trap = g_wasmer.func_call(slot->fn_editor_reveal, &args_vec, &res_vec);
+    if (trap) {
+        log_wasmer_trap("odit_on_editor_reveal", trap);
+        return NULL;
+    }
+    results->data[0] = WASM_I32_VAL(1);
     return NULL;
 }
 
@@ -1484,6 +1524,7 @@ ONYX_LIBRARY {
     ONYX_FUNC(wasm_plugin_shutdown)
     ONYX_FUNC(wasm_plugin_event)
     ONYX_FUNC(wasm_plugin_render)
+    ONYX_FUNC(wasm_plugin_editor_reveal)
     ONYX_FUNC(wasm_plugin_mem_read)
     ONYX_FUNC(wasm_plugin_mem_write)
     ONYX_FUNC(wasm_plugin_mem_size)

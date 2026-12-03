@@ -56,6 +56,16 @@ LspCompletionItem :: struct {
     kind:        i32;
 }
 
+LSP_DOC_CAP :: 32
+
+LspDoc :: struct {
+    used:    bool;
+    path:    str;
+    version: i32;
+    pending: bool;
+    timer:   f32;
+}
+
 LspClient :: struct {
     state:              LspState;
     proc_handle:        u32;
@@ -68,11 +78,11 @@ LspClient :: struct {
     pending:            [..] PendingRequest;
     rx_buf:             [..] u8;
 
-    // Currently synced document
-    opened_path:        str;
-    opened_version:     i32;
-    change_pending:     bool;
-    change_timer:       f32;
+    // One LSP document per open path. A path stays open until its last view detaches.
+    docs:               [LSP_DOC_CAP] LspDoc;
+
+    hover_view:         u32;
+    comp_view:          u32;
 
     // Live LSP data consumed by Editor & WASM Host ABI
     tx_buf:             [..] u8;
@@ -199,7 +209,7 @@ lsp_init :: (c: &LspClient) {
     c.completions    = make([..] LspCompletionItem);
     c.workspace_abs  = str.copy(os.getcwd());
     c.onyx_bin       = resolve_onyx_bin();
-    c.opened_path    = "";
+    for i in 0 .. LSP_DOC_CAP do c.docs[i] = LspDoc.{};
     c.symbols_path   = "";
     c.hover_text     = "";
     c.last_log       = "";
@@ -252,24 +262,53 @@ lsp_shutdown :: (c: &LspClient) {
     c.state = .Disconnected;
 }
 
+#local
+lsp_doc_slot :: (c: &LspClient, path: str) -> &LspDoc {
+    if path.count == 0 do return null;
+    for i in 0 .. LSP_DOC_CAP {
+        if c.docs[i].used && str.equal(c.docs[i].path, path) do return &c.docs[i];
+    }
+    return null;
+}
+
+lsp_has_doc :: (c: &LspClient, path: str) -> bool {
+    return lsp_doc_slot(c, path) != null;
+}
+
+lsp_did_close :: (c: &LspClient, rel_path: str) {
+    slot := lsp_doc_slot(c, rel_path);
+    if slot == null do return;
+    if c.state == .Ready {
+        uri := path_to_uri(c, rel_path);
+        lsp_send_raw(c, core.tprintf(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+            json_escape(uri)
+        ));
+    }
+    if slot.path.count > 0 do str.free(slot.path);
+    *slot = LspDoc.{};
+}
+
 lsp_did_open :: (c: &LspClient, rel_path: str, text: str) {
     if c.state != .Ready || rel_path.count == 0 do return;
     if !str.ends_with(rel_path, ".onyx") do return;
+    if lsp_doc_slot(c, rel_path) != null do return;
 
-    // Close previously opened doc if switching
-    if c.opened_path.count > 0 && !str.equal(c.opened_path, rel_path) {
-        old_uri := path_to_uri(c, c.opened_path);
-        lsp_send_raw(c, core.tprintf(
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
-            json_escape(old_uri)
-        ));
+    slot: &LspDoc = null;
+    for i in 0 .. LSP_DOC_CAP {
+        if !c.docs[i].used {
+            slot = &c.docs[i];
+            break;
+        }
     }
-
-    c.opened_path    = str.copy(rel_path);
-    c.opened_version = 1;
-    c.change_pending = false;
-    c.hover_visible  = false;
-    c.comp_open      = false;
+    if slot == null do return;
+    slot.used = true;
+    slot.path = str.copy(rel_path);
+    slot.version = 1;
+    slot.pending = false;
+    slot.timer = 0.0;
+    c.hover_visible = false;
+    c.comp_open = false;
 
     uri := path_to_uri(c, rel_path);
     msg := make(dyn_str, text.count + 256, context.temp_allocator);
@@ -282,21 +321,31 @@ lsp_did_open :: (c: &LspClient, rel_path: str, text: str) {
     lsp_request_symbols(c, rel_path);
 }
 
-lsp_mark_changed :: (c: &LspClient) {
-    if c.state != .Ready || c.opened_path.count == 0 do return;
-    c.change_pending = true;
-    c.change_timer   = 0.35f; // debounce 350ms
+lsp_mark_changed :: (c: &LspClient, rel_path: str) {
+    slot := lsp_doc_slot(c, rel_path);
+    if c.state != .Ready || slot == null do return;
+    slot.pending = true;
+    slot.timer   = 0.35f; // debounce 350ms
 }
 
-lsp_flush_change :: (c: &LspClient, text: str) {
-    if c.state != .Ready || c.opened_path.count == 0 do return;
-    c.change_pending = false;
-    c.opened_version += 1;
-    uri := path_to_uri(c, c.opened_path);
+// A path whose debounced edit is ready to send. Empty when nothing is due.
+lsp_due_path :: (c: &LspClient) -> str {
+    for i in 0 .. LSP_DOC_CAP {
+        if c.docs[i].used && c.docs[i].pending && c.docs[i].timer <= 0.0 do return c.docs[i].path;
+    }
+    return "";
+}
+
+lsp_flush_change :: (c: &LspClient, rel_path: str, text: str) {
+    slot := lsp_doc_slot(c, rel_path);
+    if c.state != .Ready || slot == null do return;
+    slot.pending = false;
+    slot.version += 1;
+    uri := path_to_uri(c, rel_path);
     msg := make(dyn_str, text.count + 256, context.temp_allocator);
     Array.concat(&msg, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"");
     Array.concat(&msg, json_escape(uri));
-    Array.concat(&msg, core.tprintf("\",\"version\":{}}},\"contentChanges\":[{{\"text\":\"", c.opened_version));
+    Array.concat(&msg, core.tprintf("\",\"version\":{}}},\"contentChanges\":[{{\"text\":\"", slot.version));
     Array.concat(&msg, json_escape(text));
     Array.concat(&msg, "\"}]}}");
     lsp_send_raw(c, msg);
@@ -305,7 +354,9 @@ lsp_flush_change :: (c: &LspClient, text: str) {
 lsp_did_save :: (c: &LspClient, rel_path: str, text: str) {
     if c.state != .Ready || rel_path.count == 0 do return;
     if !str.ends_with(rel_path, ".onyx") do return;
-    if c.change_pending do lsp_flush_change(c, text);
+    if slot := lsp_doc_slot(c, rel_path); slot != null && slot.pending {
+        lsp_flush_change(c, rel_path, text);
+    }
 
     uri := path_to_uri(c, rel_path);
     msg := core.tprintf(
@@ -329,13 +380,14 @@ lsp_request_symbols :: (c: &LspClient, rel_path: str) {
     ));
 }
 
-lsp_request_hover :: (c: &LspClient, rel_path: str, line_0: i32, col_0: i32) {
+lsp_request_hover :: (c: &LspClient, rel_path: str, line_0: i32, col_0: i32, view_id: u32 = 0) {
     if c.state != .Ready || rel_path.count == 0 do return;
     req_id := c.next_req_id;
     c.next_req_id += 1;
     c.pending << .{ req_id, .Hover, str.copy(rel_path) };
     c.hover_line = line_0;
     c.hover_col  = col_0;
+    c.hover_view = view_id;
 
     uri := path_to_uri(c, rel_path);
     lsp_send_raw(c, core.tprintf(
@@ -370,11 +422,12 @@ lsp_request_references :: (c: &LspClient, rel_path: str, line_0: i32, col_0: i32
     ));
 }
 
-lsp_request_completion :: (c: &LspClient, rel_path: str, line_0: i32, col_0: i32) {
+lsp_request_completion :: (c: &LspClient, rel_path: str, line_0: i32, col_0: i32, view_id: u32 = 0) {
     if c.state != .Ready || rel_path.count == 0 do return;
     req_id := c.next_req_id;
     c.next_req_id += 1;
     c.pending << .{ req_id, .Completion, str.copy(rel_path) };
+    c.comp_view = view_id;
 
     uri := path_to_uri(c, rel_path);
     lsp_send_raw(c, core.tprintf(
@@ -394,8 +447,10 @@ lsp_poll :: (c: &LspClient, dt: f32) -> bool {
 
     lsp_flush_tx(c);
 
-    if c.change_pending && c.change_timer > 0.0f {
-        c.change_timer -= dt;
+    for i in 0 .. LSP_DOC_CAP {
+        if c.docs[i].used && c.docs[i].pending && c.docs[i].timer > 0.0f {
+            c.docs[i].timer -= dt;
+        }
     }
 
     // Drain all available non-blocking chunks from stdout
