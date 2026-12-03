@@ -317,6 +317,8 @@ static const HostOpSpec g_host_ops[] = {
     { "workspace_file_exists",       71 },
     { "workspace_delete_file",       72 },
     { "workspace_mkdir",             73 },
+    { "workspace_rename",            74 },
+    { "workspace_remove",            75 },
 
     // D. Process, Async HTTP & Compiler / WAT (80..89)
     { "proc_spawn",                  80 },

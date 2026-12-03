@@ -74,6 +74,57 @@ sanitize_rel_path :: (rel: str) -> ? str {
     return core.tprintf("{}/{}", g_host_ctx.workspace_root, rel);
 }
 
+/// True when `path` is strictly inside `root` (`root` itself does not match).
+#local
+rel_is_inside :: (path, root: str) -> bool {
+    if root.count == 0 || path.count <= root.count do return false;
+    if path[root.count] != '/' do return false;
+    for i in 0 .. root.count {
+        if path[i] != root[i] do return false;
+    }
+    return true;
+}
+
+/// Heap-copies `path` with `old_rel` swapped for `new_rel`. Empty when unchanged.
+#local
+remap_rel :: (path, old_rel, new_rel: str) -> str {
+    if path.count == 0 || old_rel.count == 0 do return "";
+    if str.equal(path, old_rel) do return str.copy(new_rel);
+    if !rel_is_inside(path, old_rel) do return "";
+    rest := path[old_rel.count .. path.count];
+    return str.copy(core.tprintf("{}{}", new_rel, rest));
+}
+
+#local
+ensure_parent_dirs :: (fp: str) -> bool {
+    for i in 1 .. fp.count {
+        if fp[i] == '/' {
+            dir := fp[0 .. i];
+            if dir.count == 0 || os.is_directory(dir) do continue;
+            if os.is_file(dir) do return false;
+            if !os.Directory.create(dir) do return false;
+        }
+    }
+    return true;
+}
+
+#local
+apply_editor_rename :: (old_rel, new_rel: str) {
+    b := &g_host_ctx.ed.buf;
+    mapped := remap_rel(b.path, old_rel, new_rel);
+    if mapped.count > 0 {
+        if b.path.data != null && b.path.count > 0 do str.free(b.path);
+        b.path = mapped;
+    }
+    for &m in b.gutter_markers {
+        mp := remap_rel(m.path, old_rel, new_rel);
+        if mp.count > 0 {
+            if m.path.data != null && m.path.count > 0 do str.free(m.path);
+            m.path = mp;
+        }
+    }
+}
+
 #local
 sanitize_storage_segment :: (s: str) -> str {
     if s.count == 0 do return "";
@@ -804,6 +855,73 @@ __odit_host_dispatch :: (handle: u32, opcode: u32) -> void {
                 ret_i32(0);
             } else {
                 ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+            }
+        }
+
+        case 74 { // workspace_rename(old_ptr, old_len, new_ptr, new_len) -> i32
+            old_rel := guest_read_str(handle, arg_u32(0), arg_u32(1));
+            new_rel := guest_read_str(handle, arg_u32(2), arg_u32(3));
+            if old_rel.count == 0 || new_rel.count == 0 || str.equal(old_rel, ".") || str.equal(new_rel, ".") {
+                ret_i32(cast(i32) abi.AbiError.InvalidArg);
+            } elseif str.equal(old_rel, new_rel) {
+                ret_i32(0);
+            } elseif rel_is_inside(new_rel, old_rel) {
+                ret_i32(cast(i32) abi.AbiError.InvalidArg);
+            } else {
+                if ofp := sanitize_rel_path(old_rel); ofp {
+                    if nfp := sanitize_rel_path(new_rel); nfp {
+                        old_fp := ofp->unwrap();
+                        new_fp := nfp->unwrap();
+                        src_ok := os.is_directory(old_fp) || os.is_file(old_fp);
+                        dst_exists := os.is_directory(new_fp) || os.is_file(new_fp);
+                        if !src_ok {
+                            ret_i32(cast(i32) abi.AbiError.NotFound);
+                        } elseif dst_exists || str.equal(new_fp, g_host_ctx.workspace_root) {
+                            ret_i32(cast(i32) abi.AbiError.InvalidArg);
+                        } elseif !ensure_parent_dirs(new_fp) {
+                            ret_i32(cast(i32) abi.AbiError.Unknown);
+                        } elseif os.rename_file(old_fp, new_fp) {
+                            apply_editor_rename(old_rel, new_rel);
+                            ret_i32(0);
+                        } else {
+                            ret_i32(cast(i32) abi.AbiError.Unknown);
+                        }
+                    } else {
+                        ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+                    }
+                } else {
+                    ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+                }
+            }
+        }
+
+        case 75 { // workspace_remove(rel_ptr, rel_len) -> i32  file or directory tree
+            rel := guest_read_str(handle, arg_u32(0), arg_u32(1));
+            if rel.count == 0 || str.equal(rel, ".") {
+                ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+            } else {
+                if full := sanitize_rel_path(rel); full {
+                    fp := full->unwrap();
+                    if str.equal(fp, g_host_ctx.workspace_root) {
+                        ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+                    } elseif os.is_directory(fp) {
+                        if os.Directory.remove_recursive(fp) {
+                            ret_i32(0);
+                        } else {
+                            ret_i32(cast(i32) abi.AbiError.Unknown);
+                        }
+                    } elseif os.is_file(fp) {
+                        if os.remove_file(fp) {
+                            ret_i32(0);
+                        } else {
+                            ret_i32(cast(i32) abi.AbiError.Unknown);
+                        }
+                    } else {
+                        ret_i32(cast(i32) abi.AbiError.NotFound);
+                    }
+                } else {
+                    ret_i32(cast(i32) abi.AbiError.PermissionDenied);
+                }
             }
         }
 

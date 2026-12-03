@@ -947,6 +947,19 @@ workspace_mkdir :: (rel_path: str) -> bool {
     return abi.workspace_mkdir(cast(u32) rel_path.data, cast(u32) rel_path.count) >= 0;
 }
 
+/// Renames or moves a file or directory within the workspace.
+workspace_rename :: (old_path: str, new_path: str) -> bool {
+    return abi.workspace_rename(
+        cast(u32) old_path.data, cast(u32) old_path.count,
+        cast(u32) new_path.data, cast(u32) new_path.count
+    ) >= 0;
+}
+
+/// Deletes a file, or a directory and its contents. Refuses the workspace root.
+workspace_remove :: (rel_path: str) -> bool {
+    return abi.workspace_remove(cast(u32) rel_path.data, cast(u32) rel_path.count) >= 0;
+}
+
 /// Starts an async HTTP GET request; poll & read the response body using `proc_poll` / `proc_read`.
 http_fetch :: (url: str) -> u32 {
     return abi.http_fetch(cast(u32) url.data, cast(u32) url.count);

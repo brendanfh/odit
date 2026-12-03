@@ -2,18 +2,16 @@
 // Onyx Editor ("odit") — File Explorer WASM Plugin
 // =============================================================================
 // Sandboxed `.wasm` mini-app communicating exclusively through `odit_host`:
-//   - Expandable directory tree covering ALL workspace folders (only skips `.git`)
-//   - Instant filename/path filter input + `Refresh` + `Collapse` controls
-//   - Single-click any folder row to expand/collapse; single-click any file row
-//     to immediately open & focus it in the Core Code Editor
-//   - Tracks `ActiveFileChanged` to highlight the open file
-//   - Clears guest `temp_allocator` every frame (`sdk.begin_frame()`) so nested
-//     folder expansion never exhausts scratch memory!
+//   - Expandable directory tree covering workspace folders (skips `.git`)
+//   - Filter field, icon toolbar (new / collapse / refresh), and hover actions
+//   - Single-click a folder to expand it, or a file to open it in the editor
+//   - Right-click (or the row "..." button) to create, rename, copy, or delete
+//   - Quietly rebuilds the visible tree every few seconds
 
 #load "../../abi/abi.onyx"
 #load "../../sdk/plugin_sdk.onyx"
 
-use core { memory, Array }
+use core { Array, tprintf }
 use odit.abi
 use odit.sdk
 
@@ -24,6 +22,36 @@ TreeNode :: struct {
     depth:  i32;
 }
 
+DialogKind :: enum {
+    None;
+    NewFile;
+    NewFolder;
+    Rename;
+    Delete;
+}
+
+MenuAction :: enum {
+    None;
+    NewFile;
+    NewFolder;
+    Rename;
+    CopyPath;
+    Delete;
+    Refresh;
+}
+
+// Self-test clicks the filter at (40, 18) and rows at y=52 and y=78.
+// Keep the toolbar ending at y=42 and each row exactly 26px tall.
+PAD    :: 8.0f;
+CTRL_Y :: 8.0f;
+CTRL_H :: 26.0f;
+LIST_Y :: 42.0f;
+ROW_H  :: 26.0f;
+ICON   :: 26.0f;
+ITEM_H :: 28.0f;
+MENU_W :: 188.0f;
+AUTO_REFRESH_SEC :: 2.5f;
+
 g_nodes:         [..] TreeNode;
 g_expanded:      [..] str;
 g_active_path:   str = "";
@@ -31,8 +59,26 @@ g_scroll_y:      f32 = 0.0;
 g_filter_buf:    [96] u8;
 g_filter_len:    u32 = 0;
 g_needs_refresh: bool = true;
+g_refresh_acc:   f32 = 0.0;
 
-MANIFEST_JSON :: """{"id":"odit.file_explorer","title":"File Explorer","version":"0.2.0","default_slot":0,"default_width":320,"default_height":440,"event_mask":577,"allow_multiple":false}"""
+g_menu_open:   bool = false;
+g_menu_x:      f32 = 0.0;
+g_menu_y:      f32 = 0.0;
+g_menu_path:   str = "";
+g_menu_name:   str = "";
+g_menu_is_dir: bool = false;
+g_menu_acts:   [6] MenuAction;
+g_menu_n:      i32 = 0;
+
+g_dialog:        DialogKind = .None;
+g_dialog_parent: str = "";
+g_dialog_target: str = "";
+g_dialog_is_dir: bool = false;
+g_defer_dialog:  bool = false;
+g_name_buf:      [160] u8;
+g_name_len:      u32 = 0;
+
+MANIFEST_JSON :: """{"id":"odit.file_explorer","title":"File Explorer","version":"0.3.0","default_slot":0,"default_width":320,"default_height":440,"event_mask":577,"allow_multiple":false}"""
 
 #export "odit_plugin_manifest" plugin_manifest
 plugin_manifest :: (out_ptr: u32, out_cap: u32) -> i32 {
@@ -46,8 +92,10 @@ plugin_init :: (window_id: u32) -> i32 {
     g_expanded << sdk.copy_str("src");
     g_expanded << sdk.copy_str("plugins");
 
-    sdk.register_command("file_explorer.refresh",  "File Explorer: Refresh Tree", "");
-    sdk.register_command("file_explorer.collapse", "File Explorer: Collapse All Folders", "");
+    sdk.register_command("file_explorer.refresh",    "File Explorer: Refresh Tree", "");
+    sdk.register_command("file_explorer.collapse",   "File Explorer: Collapse All Folders", "");
+    sdk.register_command("file_explorer.new_file",   "File Explorer: New File", "");
+    sdk.register_command("file_explorer.new_folder", "File Explorer: New Folder", "");
 
     g_active_path = sdk.copy_str(sdk.editor_active_path(context.temp_allocator));
     g_needs_refresh = true;
@@ -55,7 +103,21 @@ plugin_init :: (window_id: u32) -> i32 {
 }
 
 #export "odit_plugin_shutdown" plugin_shutdown
-plugin_shutdown :: (window_id: u32) -> void {}
+plugin_shutdown :: (window_id: u32) -> void {
+    clear_nodes();
+    for &s in g_expanded do sdk.free_str(*s);
+    Array.clear(&g_expanded);
+    sdk.free_str(g_active_path);
+    sdk.free_str(g_menu_path);
+    sdk.free_str(g_menu_name);
+    sdk.free_str(g_dialog_parent);
+    sdk.free_str(g_dialog_target);
+    g_active_path = "";
+    g_menu_path = "";
+    g_menu_name = "";
+    g_dialog_parent = "";
+    g_dialog_target = "";
+}
 
 #export "odit_plugin_event" plugin_event
 plugin_event :: (window_id: u32, event_type: u32, payload_ptr: u32, payload_len: u32) -> void {
@@ -68,13 +130,16 @@ plugin_event :: (window_id: u32, event_type: u32, payload_ptr: u32, payload_len:
         g_needs_refresh = true;
     } elseif ev == .CommandInvoked && payload_ptr != 0 && payload_len > 0 {
         payload := str.{ cast([&] u8) payload_ptr, cast(i32) payload_len };
-        if str_contains_ci(payload, "file_explorer.refresh") {
+        if str_contains_ci(payload, "file_explorer.new_file") {
+            open_dialog(.NewFile, "", "", "", false, true);
+        } elseif str_contains_ci(payload, "file_explorer.new_folder") {
+            open_dialog(.NewFolder, "", "", "", true, true);
+        } elseif str_contains_ci(payload, "file_explorer.refresh") {
             g_needs_refresh = true;
+            g_refresh_acc = 0.0f;
             sdk.notify(.Info, "Refreshed File Explorer");
         } elseif str_contains_ci(payload, "file_explorer.collapse") {
-            for &s in g_expanded do sdk.free_str(*s);
-            Array.clear(&g_expanded);
-            g_needs_refresh = true;
+            collapse_all();
         }
     }
 }
@@ -102,10 +167,26 @@ toggle_expanded :: (dir_path: str) {
 }
 
 #local
+collapse_all :: () {
+    for &s in g_expanded do sdk.free_str(*s);
+    Array.clear(&g_expanded);
+    g_needs_refresh = true;
+    g_refresh_acc = 0.0f;
+}
+
+#local
+clear_nodes :: () {
+    for &n in g_nodes {
+        sdk.free_str(n.name);
+        sdk.free_str(n.path);
+    }
+    Array.clear(&g_nodes);
+}
+
+#local
 populate_dir :: (rel_dir: str, depth: i32) {
     if depth > 8 || g_nodes.count >= 600 do return;
 
-    // Copy JSON to heap for recursion safety (nested calls won't clobber parent slices)
     js := sdk.workspace_list_dir_json(rel_dir, context.allocator);
     defer sdk.free_str(js);
 
@@ -115,7 +196,6 @@ populate_dir :: (rel_dir: str, depth: i32) {
         name   := sdk.json_get_str(obj, "name", context.temp_allocator);
         path   := sdk.json_get_str(obj, "path", context.temp_allocator);
         is_dir := sdk.json_get_bool(obj, "is_dir");
-
         if name.count == 0 do continue;
 
         owned_path := sdk.copy_str(path);
@@ -134,23 +214,555 @@ populate_dir :: (rel_dir: str, depth: i32) {
 
 #local
 rebuild_tree :: () {
-    for &n in g_nodes {
-        sdk.free_str(n.name);
-        sdk.free_str(n.path);
-    }
-    Array.clear(&g_nodes);
+    clear_nodes();
     populate_dir("", 0);
     g_needs_refresh = false;
+}
+
+#local
+parent_dir :: (path: str) -> str {
+    if path.count == 0 do return "";
+    i := path.count - 1;
+    while i >= 0 {
+        if path[i] == '/' do return path[0 .. i];
+        i -= 1;
+    }
+    return "";
+}
+
+#local
+base_name :: (path: str) -> str {
+    p := parent_dir(path);
+    if p.count == 0 do return path;
+    if path.count <= p.count + 1 do return path;
+    return path[(p.count + 1) .. path.count];
+}
+
+#local
+join_path :: (dir, name: str) -> str {
+    if dir.count == 0 do return name;
+    return tprintf("{}/{}", dir, name);
+}
+
+#local
+has_dir_prefix :: (path, prefix: str) -> bool {
+    if prefix.count == 0 || path.count <= prefix.count do return false;
+    if path[prefix.count] != '/' do return false;
+    for i in 0 .. prefix.count {
+        if path[i] != prefix[i] do return false;
+    }
+    return true;
+}
+
+#local
+remap_copy :: (path, old_p, new_p: str) -> str {
+    if path.count == 0 || old_p.count == 0 do return "";
+    if str.equal(path, old_p) do return sdk.copy_str(new_p);
+    if !has_dir_prefix(path, old_p) do return "";
+    rest := path[old_p.count .. path.count];
+    return sdk.copy_str(tprintf("{}{}", new_p, rest));
+}
+
+#local
+retarget_paths :: (old_p, new_p: str) {
+    mapped := remap_copy(g_active_path, old_p, new_p);
+    if mapped.count > 0 {
+        sdk.free_str(g_active_path);
+        g_active_path = mapped;
+    }
+    i := 0;
+    while i < g_expanded.count {
+        m := remap_copy(g_expanded[i], old_p, new_p);
+        if m.count > 0 {
+            sdk.free_str(g_expanded[i]);
+            g_expanded[i] = m;
+        }
+        i += 1;
+    }
+}
+
+#local
+forget_path :: (removed: str) {
+    if str.equal(g_active_path, removed) || has_dir_prefix(g_active_path, removed) {
+        sdk.free_str(g_active_path);
+        g_active_path = "";
+    }
+    i := 0;
+    while i < g_expanded.count {
+        p := g_expanded[i];
+        if str.equal(p, removed) || has_dir_prefix(p, removed) {
+            sdk.free_str(p);
+            Array.remove_at(&g_expanded, i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#local
+reveal_dir :: (dir: str) {
+    cur := dir;
+    steps := 0;
+    while cur.count > 0 && steps < 24 {
+        if !is_expanded(cur) {
+            g_expanded << sdk.copy_str(cur);
+        }
+        cur = parent_dir(cur);
+        steps += 1;
+    }
 }
 
 #local
 ext_color :: (name: str) -> u32 {
     if str.ends_with(name, ".onyx") do return sdk.theme_color(.Accent);
     if str.ends_with(name, ".c") || str.ends_with(name, ".h") do return sdk.theme_color(.Info);
-    if str.ends_with(name, ".md")   do return sdk.theme_color(.Info);
+    if str.ends_with(name, ".md") do return sdk.theme_color(.Info);
     if str.ends_with(name, ".json") || str.ends_with(name, ".kdl") do return sdk.theme_color(.Warning);
     if str.ends_with(name, ".nu") || str.ends_with(name, ".sh") do return sdk.theme_color(.Success);
-    return sdk.theme_color(.TextPrimary);
+    return sdk.theme_color(.TextSecondary);
+}
+
+#local
+draw_plus_icon :: (x, y, s: f32, col: u32) {
+    cx := x + s * 0.5f;
+    cy := y + s * 0.5f;
+    sdk.draw_line(cx, cy - 5.0f, cx, cy + 5.0f, 1.6f, col);
+    sdk.draw_line(cx - 5.0f, cy, cx + 5.0f, cy, 1.6f, col);
+}
+
+#local
+draw_fold_icon :: (x, y, s: f32, col: u32) {
+    cx := x + s * 0.5f;
+    cy := y + s * 0.5f;
+    sdk.draw_line(cx - 4.6f, cy - 1.0f, cx, cy - 5.0f, 1.5f, col);
+    sdk.draw_line(cx, cy - 5.0f, cx + 4.6f, cy - 1.0f, 1.5f, col);
+    sdk.draw_line(cx - 4.6f, cy + 4.2f, cx, cy + 0.2f, 1.5f, col);
+    sdk.draw_line(cx, cy + 0.2f, cx + 4.6f, cy + 4.2f, 1.5f, col);
+}
+
+#local
+draw_refresh_icon :: (x, y, s: f32, col: u32) {
+    cx := x + s * 0.5f;
+    cy := y + s * 0.5f;
+    sdk.draw_arrow(cx - 5.0f, cy - 2.7f, cx + 3.6f, cy - 2.7f, 1.45f, 3.2f, col);
+    sdk.draw_arrow(cx + 5.0f, cy + 2.7f, cx - 3.6f, cy + 2.7f, 1.45f, 3.2f, col);
+}
+
+#local
+draw_chevron :: (x, y: f32, open: bool, col: u32) {
+    if open {
+        sdk.draw_line(x, y + 3.0f, x + 4.0f, y + 7.0f, 1.45f, col);
+        sdk.draw_line(x + 4.0f, y + 7.0f, x + 8.0f, y + 3.0f, 1.45f, col);
+    } else {
+        sdk.draw_line(x + 2.0f, y + 1.0f, x + 6.0f, y + 5.0f, 1.45f, col);
+        sdk.draw_line(x + 6.0f, y + 5.0f, x + 2.0f, y + 9.0f, 1.45f, col);
+    }
+}
+
+#local
+draw_folder_glyph :: (x, y: f32, col: u32) {
+    sdk.draw_rect(x, y + 1.0f, 6.0f, 3.0f, col, 1.0f);
+    sdk.draw_rect(x, y + 3.0f, 12.0f, 8.0f, col, 1.5f);
+}
+
+#local
+draw_file_glyph :: (x, y: f32, col: u32) {
+    sdk.draw_rect(x + 1.0f, y, 9.0f, 12.0f, 0, 1.5f, col, 1.2f);
+    sdk.draw_line(x + 6.0f, y, x + 10.0f, y + 4.0f, 1.2f, col);
+    sdk.draw_line(x + 6.0f, y, x + 6.0f, y + 4.0f, 1.2f, col);
+    sdk.draw_line(x + 6.0f, y + 4.0f, x + 10.0f, y + 4.0f, 1.2f, col);
+}
+
+#local
+icon_button :: (id: u32, x, y: f32, tip: str, which: i32, interactive: bool) -> bool {
+    clicked := false;
+    hovered := false;
+    if interactive {
+        st := sdk.button(id, x, y, ICON, CTRL_H, "", .Ghost);
+        hovered = sdk.is_hovered(st);
+        clicked = sdk.is_clicked(st);
+        if hovered do sdk.tooltip(tip);
+    } else {
+        sdk.draw_rect(x, y, ICON, CTRL_H, 0, 5.0f, sdk.theme_color(.Border), 1.0f);
+    }
+    col := sdk.theme_color(.TextDisabled);
+    if interactive {
+        col = sdk.theme_color(.Accent) if hovered else sdk.theme_color(.TextSecondary);
+    }
+    if which == 0 do draw_plus_icon(x, y, ICON, col);
+    elseif which == 1 do draw_fold_icon(x, y, ICON, col);
+    else do draw_refresh_icon(x, y, ICON, col);
+    return clicked;
+}
+
+#local
+draw_toolbar :: (width: f32, interactive: bool) -> (plus: bool, fold: bool, refresh: bool) {
+    sdk.draw_rect(0.0f, 0.0f, width, LIST_Y, sdk.theme_color(.BgHeader), 0.0f);
+    sdk.draw_line(0.0f, LIST_Y - 1.0f, width, LIST_Y - 1.0f, 1.0f, sdk.theme_color(.Border));
+
+    inner := width - PAD * 2.0f;
+    if inner < 120.0f do inner = 120.0f;
+    icons := ICON * 3.0f + 8.0f;
+    inp_w := inner - icons - 4.0f;
+    if inp_w < 48.0f do inp_w = 48.0f;
+
+    if interactive {
+        sdk.input_text(1, PAD, CTRL_Y, inp_w, CTRL_H, g_filter_buf, &g_filter_len, "Filter files...");
+    } else {
+        sdk.draw_rect(PAD, CTRL_Y, inp_w, CTRL_H, sdk.theme_color(.BgSurface), 5.0f, sdk.theme_color(.Border), 1.0f);
+        shown := str.{ &g_filter_buf[0], cast(i32) g_filter_len };
+        label := shown if shown.count > 0 else "Filter files...";
+        col := sdk.theme_color(.TextPrimary) if shown.count > 0 else sdk.theme_color(.TextDisabled);
+        sdk.draw_text(PAD + 8.0f, CTRL_Y + 6.0f, label, 13.0f, col);
+    }
+
+    x0 := PAD + inp_w + 4.0f;
+    plus_hit    := icon_button(2, x0,               CTRL_Y, "New file or folder", 0, interactive);
+    fold_hit    := icon_button(3, x0 + ICON + 4.0f, CTRL_Y, "Collapse all",       1, interactive);
+    refresh_hit := icon_button(4, x0 + (ICON + 4.0f) * 2.0f, CTRL_Y, "Refresh",   2, interactive);
+    return plus_hit, fold_hit, refresh_hit;
+}
+
+#local
+set_owned :: (dst: &str, src: str) {
+    sdk.free_str(*dst);
+    *dst = sdk.copy_str(src);
+}
+
+#local
+open_menu :: (x, y: f32, path, name: str, is_dir: bool) {
+    g_menu_open = true;
+    g_menu_x = x;
+    g_menu_y = y;
+    g_menu_is_dir = is_dir;
+    set_owned(&g_menu_path, path);
+    set_owned(&g_menu_name, name);
+}
+
+#local
+close_menu :: () {
+    g_menu_open = false;
+}
+
+#local
+fill_menu_items :: () {
+    g_menu_n = 0;
+    g_menu_acts[g_menu_n] = .NewFile;   g_menu_n += 1;
+    g_menu_acts[g_menu_n] = .NewFolder; g_menu_n += 1;
+    if g_menu_path.count == 0 {
+        g_menu_acts[g_menu_n] = .Refresh; g_menu_n += 1;
+    } else {
+        g_menu_acts[g_menu_n] = .Rename;   g_menu_n += 1;
+        g_menu_acts[g_menu_n] = .CopyPath; g_menu_n += 1;
+        g_menu_acts[g_menu_n] = .Delete;   g_menu_n += 1;
+    }
+}
+
+#local
+act_label :: (a: MenuAction) -> str {
+    if a == .NewFile   do return "New File";
+    if a == .NewFolder do return "New Folder";
+    if a == .Rename    do return "Rename";
+    if a == .CopyPath  do return "Copy Path";
+    if a == .Delete    do return "Delete";
+    if a == .Refresh   do return "Refresh";
+    return "";
+}
+
+#local
+menu_height :: () -> f32 {
+    h: f32 = 8.0f;
+    for i in 0 .. g_menu_n {
+        if g_menu_acts[i] == .Delete do h += 8.0f;
+        h += ITEM_H;
+    }
+    return h + 4.0f;
+}
+
+#local
+item_y :: (top: f32, index: i32) -> f32 {
+    y := top + 4.0f;
+    for i in 0 .. index {
+        if g_menu_acts[i] == .Delete do y += 8.0f;
+        y += ITEM_H;
+    }
+    if index >= 0 && index < g_menu_n && g_menu_acts[index] == .Delete do y += 8.0f;
+    return y;
+}
+
+#local
+menu_box :: (pane_w, pane_h: f32) -> (x: f32, y: f32, w: f32, h: f32) {
+    w = MENU_W;
+    h = menu_height();
+    x = g_menu_x;
+    y = g_menu_y;
+    if x + w > pane_w - 4.0f do x = pane_w - w - 4.0f;
+    if y + h > pane_h - 4.0f do y = pane_h - h - 4.0f;
+    if x < 4.0f do x = 4.0f;
+    if y < 4.0f do y = 4.0f;
+    return;
+}
+
+#local
+create_parent_of_menu :: () -> str {
+    if g_menu_path.count == 0 do return "";
+    if g_menu_is_dir do return g_menu_path;
+    return parent_dir(g_menu_path);
+}
+
+#local
+set_name_text :: (s: str) {
+    n := s.count;
+    if n > 150 do n = 150;
+    for i in 0 .. n do g_name_buf[i] = s[i];
+    g_name_len = cast(u32) n;
+}
+
+#local
+open_dialog :: (kind: DialogKind, parent, target, prefill: str, is_dir: bool, block_click: bool) {
+    g_dialog = kind;
+    g_dialog_is_dir = is_dir;
+    set_owned(&g_dialog_parent, parent);
+    set_owned(&g_dialog_target, target);
+    set_name_text(prefill);
+    close_menu();
+    if block_click do g_defer_dialog = true;
+}
+
+#local
+close_dialog :: () {
+    g_dialog = .None;
+    g_defer_dialog = false;
+}
+
+#local
+trimmed_name :: () -> str {
+    start: i32 = 0;
+    end := cast(i32) g_name_len;
+    while start < end && (g_name_buf[start] == ' ' || g_name_buf[start] == '\t') do start += 1;
+    while end > start && (g_name_buf[end - 1] == ' ' || g_name_buf[end - 1] == '\t') do end -= 1;
+    if end <= start do return "";
+    return str.{ &g_name_buf[start], end - start };
+}
+
+#local
+name_ok :: (name: str) -> bool {
+    if name.count == 0 || name.count > 120 do return false;
+    if str.equal(name, ".") || str.equal(name, "..") do return false;
+    for i in 0 .. name.count {
+        c := name[i];
+        if c < 32 || c == '/' || c == '\\' do return false;
+    }
+    return true;
+}
+
+#local
+commit_dialog :: () {
+    if g_dialog == .Delete {
+        label := base_name(g_dialog_target);
+        if sdk.workspace_remove(g_dialog_target) {
+            forget_path(g_dialog_target);
+            g_needs_refresh = true;
+            g_refresh_acc = 0.0f;
+            sdk.notify(.Info, tprintf("Deleted {}", label));
+            close_dialog();
+        } else {
+            sdk.notify(.Error, tprintf("Could not delete {}", label));
+        }
+        return;
+    }
+
+    name := trimmed_name();
+    if !name_ok(name) {
+        sdk.notify(.Warn, "Use a name without slashes");
+        return;
+    }
+    dest := join_path(g_dialog_parent, name);
+    if g_dialog == .Rename && str.equal(dest, g_dialog_target) {
+        close_dialog();
+        return;
+    }
+    if sdk.workspace_file_exists(dest) {
+        sdk.notify(.Warn, "That name already exists");
+        return;
+    }
+
+    if g_dialog == .Rename {
+        if sdk.workspace_rename(g_dialog_target, dest) {
+            retarget_paths(g_dialog_target, dest);
+            reveal_dir(g_dialog_parent);
+            g_needs_refresh = true;
+            g_refresh_acc = 0.0f;
+            sdk.notify(.Info, tprintf("Renamed to {}", name));
+            close_dialog();
+        } else {
+            sdk.notify(.Error, "Could not rename");
+        }
+    } elseif g_dialog == .NewFolder {
+        if sdk.workspace_mkdir(dest) {
+            reveal_dir(g_dialog_parent);
+            g_needs_refresh = true;
+            g_refresh_acc = 0.0f;
+            sdk.notify(.Info, tprintf("Created folder {}", name));
+            close_dialog();
+        } else {
+            sdk.notify(.Error, "Could not create folder");
+        }
+    } else {
+        if sdk.workspace_write_file(dest, "\n") {
+            reveal_dir(g_dialog_parent);
+            g_needs_refresh = true;
+            g_refresh_acc = 0.0f;
+            if sdk.editor_open(dest, 1, 1) == 0 {
+                sdk.free_str(g_active_path);
+                g_active_path = sdk.copy_str(dest);
+            }
+            sdk.notify(.Info, tprintf("Created {}", name));
+            close_dialog();
+        } else {
+            sdk.notify(.Error, "Could not create file");
+        }
+    }
+}
+
+#local
+run_menu_action :: (act: MenuAction) {
+    if act == .NewFile {
+        open_dialog(.NewFile, create_parent_of_menu(), "", "", false, false);
+    } elseif act == .NewFolder {
+        open_dialog(.NewFolder, create_parent_of_menu(), "", "", true, false);
+    } elseif act == .Rename {
+        open_dialog(.Rename, parent_dir(g_menu_path), g_menu_path, g_menu_name, g_menu_is_dir, false);
+    } elseif act == .CopyPath {
+        sdk.set_clipboard(g_menu_path);
+        sdk.notify(.Info, "Copied path");
+        close_menu();
+    } elseif act == .Delete {
+        open_dialog(.Delete, parent_dir(g_menu_path), g_menu_path, g_menu_name, g_menu_is_dir, false);
+    } elseif act == .Refresh {
+        g_needs_refresh = true;
+        g_refresh_acc = 0.0f;
+        close_menu();
+    }
+}
+
+#local
+draw_menu :: (pane_w, pane_h, mx, my: f32) {
+    fill_menu_items();
+    x, y, w, h := menu_box(pane_w, pane_h);
+    sdk.draw_rect(x + 2.0f, y + 3.0f, w, h, 0x00000055, 8.0f);
+    sdk.draw_rect(x, y, w, h, sdk.theme_color(.BgSurface), 8.0f, sdk.theme_color(.Border), 1.0f);
+
+    for i in 0 .. g_menu_n {
+        act := g_menu_acts[i];
+        iy := item_y(y, i);
+        if act == .Delete {
+            sdk.draw_line(x + 10.0f, iy - 4.0f, x + w - 10.0f, iy - 4.0f, 1.0f, sdk.theme_color(.Border));
+        }
+        hov := mx >= (x + 4.0f) && mx <= (x + w - 4.0f) && my >= iy && my < (iy + ITEM_H);
+        if hov {
+            sdk.draw_rect(x + 6.0f, iy + 1.0f, w - 12.0f, ITEM_H - 2.0f, sdk.theme_color(.BgHover), 4.0f);
+        }
+        col := sdk.theme_color(.Error) if act == .Delete else sdk.theme_color(.TextPrimary);
+        sdk.draw_text(x + 14.0f, iy + 6.0f, act_label(act), 13.0f, col);
+    }
+}
+
+#local
+handle_menu_click :: (pane_w, pane_h: f32, mx, my: f32, left: bool) {
+    if !left do return;
+    fill_menu_items();
+    x, y, w, h := menu_box(pane_w, pane_h);
+    inside := mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+    if !inside {
+        close_menu();
+        return;
+    }
+    for i in 0 .. g_menu_n {
+        iy := item_y(y, i);
+        if my >= iy && my < (iy + ITEM_H) && mx >= x && mx <= (x + w) {
+            run_menu_action(g_menu_acts[i]);
+            return;
+        }
+    }
+}
+
+#local
+point_in :: (mx, my, x, y, w, h: f32) -> bool {
+    return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+}
+
+#local
+draw_dialog :: (ctx: &abi.FrameContext, armed: bool) {
+    sdk.draw_rect(0.0f, 0.0f, ctx.width, ctx.height, 0x00000099, 0.0f);
+
+    dw: f32 = 280.0f;
+    if ctx.width < 304.0f do dw = ctx.width - 24.0f;
+    if dw < 180.0f do dw = 180.0f;
+    dh: f32 = 168.0f;
+    if g_dialog == .Delete do dh = 148.0f;
+    dx := (ctx.width - dw) * 0.5f;
+    dy := (ctx.height - dh) * 0.32f;
+    if dx < 8.0f do dx = 8.0f;
+    if dy < 12.0f do dy = 12.0f;
+
+    sdk.draw_rect(dx + 2.0f, dy + 4.0f, dw, dh, 0x00000066, 10.0f);
+    sdk.draw_rect(dx, dy, dw, dh, sdk.theme_color(.BgSurface), 10.0f, sdk.theme_color(.BorderFocused), 1.0f);
+
+    title := "New File";
+    if g_dialog == .NewFolder do title = "New Folder";
+    elseif g_dialog == .Rename do title = "Rename";
+    elseif g_dialog == .Delete do title = "Delete";
+    sdk.draw_text(dx + 14.0f, dy + 12.0f, title, 14.0f, sdk.theme_color(.TextPrimary), .Bold);
+
+    submitted := false;
+    if g_dialog == .Delete {
+        who := base_name(g_dialog_target);
+        msg := tprintf("Delete \"{}\"? This cannot be undone.", who);
+        if g_dialog_is_dir {
+            msg = tprintf("Delete \"{}\" and everything inside it?", who);
+        }
+        sdk.draw_text_wrapped(dx + 14.0f, dy + 38.0f, dw - 28.0f, msg, 12.5f, sdk.theme_color(.TextSecondary));
+    } else {
+        sub := "In workspace root";
+        if g_dialog_parent.count > 0 do sub = tprintf("In {}", g_dialog_parent);
+        sdk.draw_text(dx + 14.0f, dy + 34.0f, sub, 11.5f, sdk.theme_color(.TextSecondary));
+        ph := "";
+        if g_dialog == .NewFile do ph = "filename.onyx";
+        elseif g_dialog == .NewFolder do ph = "folder";
+        input_st := sdk.input_text(70, dx + 14.0f, dy + 54.0f, dw - 28.0f, 28.0f, g_name_buf, &g_name_len, ph);
+        if sdk.is_submitted(input_st) do submitted = true;
+    }
+
+    bw: f32 = 86.0f;
+    by := dy + dh - 42.0f;
+    confirm_x := dx + dw - 14.0f - bw;
+    cancel_x := confirm_x - bw - 8.0f;
+    cancel_st := sdk.button(80, cancel_x, by, bw, 28.0f, "Cancel", .Ghost);
+    confirm_lbl := "Create";
+    confirm_style := abi.ButtonFlags.Primary;
+    if g_dialog == .Rename do confirm_lbl = "Rename";
+    if g_dialog == .Delete {
+        confirm_lbl = "Delete";
+        confirm_style = .Danger;
+    }
+    confirm_st := sdk.button(81, confirm_x, by, bw, 28.0f, confirm_lbl, confirm_style);
+
+    if !armed do return;
+
+    if sdk.is_clicked(cancel_st) {
+        close_dialog();
+        return;
+    }
+    if sdk.is_clicked(confirm_st) || submitted {
+        commit_dialog();
+        return;
+    }
+    left := false;
+    if (ctx.mouse_pressed & cast(u32) abi.MouseButton.Left) != 0 do left = true;
+    if left && !point_in(ctx.mouse_x, ctx.mouse_y, dx, dy, dw, dh) {
+        close_dialog();
+    }
 }
 
 #export "odit_plugin_render" plugin_render
@@ -158,98 +770,196 @@ plugin_render :: (window_id: u32, ctx_ptr: u32) -> void {
     sdk.begin_frame();
 
     ctx := cast(&abi.FrameContext) ctx_ptr;
+    dialog_was_open := g_dialog != .None;
+    menu_was_open := g_menu_open;
+    dialog_blocked := g_defer_dialog;
+    g_defer_dialog = false;
+
+    if g_dialog == .None && !g_menu_open {
+        g_refresh_acc += ctx.delta_time;
+        if g_refresh_acc >= AUTO_REFRESH_SEC {
+            g_refresh_acc = 0.0f;
+            g_needs_refresh = true;
+        }
+    }
     if g_needs_refresh do rebuild_tree();
 
-    pad: f32 = 8.0f;
-    w := ctx.width - pad * 2.0f;
-    if w < 100.0f do w = 100.0f;
-
-    // Top bar: Filter input + Collapse + Refresh buttons
-    btn_w: f32 = 64.0f;
-    inp_w := w - btn_w * 2.0f - 10.0f;
-    if inp_w < 50.0f do inp_w = 50.0f;
-
-    sdk.input_text(1, pad, pad, inp_w, 26.0f, g_filter_buf, &g_filter_len, "Filter...");
-    if sdk.button(2, pad + inp_w + 5.0f, pad, btn_w, 26.0f, "Fold", .Ghost) & .Clicked {
-        for &s in g_expanded do sdk.free_str(*s);
-        Array.clear(&g_expanded);
-        rebuild_tree();
+    pointer_in_menu := false;
+    mbx: f32 = 0.0; mby: f32 = 0.0; mbw: f32 = 0.0; mbh: f32 = 0.0;
+    if menu_was_open {
+        fill_menu_items();
+        mbx, mby, mbw, mbh = menu_box(ctx.width, ctx.height);
+        pointer_in_menu = point_in(ctx.mouse_x, ctx.mouse_y, mbx, mby, mbw, mbh);
     }
-    if sdk.button(3, pad + inp_w + btn_w + 10.0f, pad, btn_w, 26.0f, "Refresh", .Ghost) & .Clicked {
+
+    chrome_live := !dialog_was_open && !pointer_in_menu;
+    plus_hit, fold_hit, refresh_hit := draw_toolbar(ctx.width, chrome_live);
+    if chrome_live && fold_hit do collapse_all();
+    if chrome_live && refresh_hit {
+        g_needs_refresh = true;
+        g_refresh_acc = 0.0f;
         rebuild_tree();
     }
 
     filter := str.{ &g_filter_buf[0], cast(i32) g_filter_len };
-    list_y := pad + 34.0f;
-    list_h := ctx.height - list_y - pad;
+    list_h := ctx.height - LIST_Y - PAD;
     if list_h < 40.0f do list_h = 40.0f;
+    inner_w := ctx.width - PAD * 2.0f;
+    if inner_w < 100.0f do inner_w = 100.0f;
 
     vis_count := 0;
     for &n in g_nodes {
         if filter.count == 0 || str_contains_ci(n.path, filter) do vis_count += 1;
     }
 
-    row_h: f32 = 26.0f;
-    content_h := cast(f32) vis_count * row_h + 10.0f;
+    content_h := cast(f32) vis_count * ROW_H + 8.0f;
+    if content_h < list_h do content_h = list_h;
 
-    sdk.scroll_begin(10, pad, list_y, w, list_h, content_h, &g_scroll_y);
+    sdk.scroll_begin(10, PAD, LIST_Y, inner_w, list_h, content_h, &g_scroll_y);
 
     bg_sel  := sdk.theme_color(.BgSelection);
     bg_hov  := sdk.theme_color(.BgHover);
-    txt_dir := sdk.theme_color(.Warning);
+    txt     := sdk.theme_color(.TextPrimary);
     txt_sec := sdk.theme_color(.TextSecondary);
+    guide   := sdk.theme_color(.TextDisabled);
     accent  := sdk.theme_color(.Accent);
+    folder_c := sdk.theme_color(.Warning);
 
-    ry := list_y;
-    clicked_dir := "";
-    clicked_file := "";
-
+    tree_live := !menu_was_open && !dialog_was_open;
+    in_list := (ctx.flags & abi.FRAME_FLAG_HOVERED) != 0 &&
+               ctx.mouse_y >= LIST_Y && ctx.mouse_y <= (LIST_Y + list_h);
+    left_press := false;
+    right_press := false;
+    if (ctx.mouse_pressed & cast(u32) abi.MouseButton.Left) != 0 do left_press = true;
+    if (ctx.mouse_pressed & cast(u32) abi.MouseButton.Right) != 0 do right_press = true;
     mx := ctx.mouse_x;
     my := ctx.mouse_y + g_scroll_y;
-    in_list := (ctx.flags & abi.FRAME_FLAG_HOVERED) != 0 &&
-               ctx.mouse_y >= list_y && ctx.mouse_y <= (list_y + list_h);
-    lclick := in_list && (ctx.mouse_pressed & cast(u32) abi.MouseButton.Left) != 0;
+
+    ry := LIST_Y;
+    clicked_dir := "";
+    clicked_file := "";
+    menu_path := "";
+    menu_name := "";
+    menu_is_dir := false;
+    want_menu := false;
+    row_hit_any := false;
 
     for &n in g_nodes {
         if filter.count > 0 && !str_contains_ci(n.path, filter) do continue;
 
-        hov := in_list && mx >= pad && mx <= (pad + w - 6.0f) && my >= ry && my < (ry + row_h);
+        row_w := inner_w - 6.0f;
+        hov := in_list && mx >= PAD && mx <= (PAD + row_w) && my >= ry && my < (ry + ROW_H);
+        if hov do row_hit_any = true;
         is_active := !n.is_dir && g_active_path.count > 0 && str.equal(n.path, g_active_path);
+        more_x := PAD + row_w - 26.0f;
+        more_hov := hov && mx >= more_x;
 
         if is_active {
-            sdk.draw_rect(pad, ry, w - 6.0f, row_h - 1.0f, bg_sel, 3.0f);
-            sdk.draw_rect(pad, ry + 2.0f, 3.0f, row_h - 5.0f, accent, 1.0f);
+            sdk.draw_rect(PAD, ry + 1.0f, row_w, ROW_H - 2.0f, bg_sel, 4.0f);
+            sdk.draw_rect(PAD, ry + 5.0f, 3.0f, ROW_H - 10.0f, accent, 1.5f);
         } elseif hov {
-            sdk.draw_rect(pad, ry, w - 6.0f, row_h - 1.0f, bg_hov, 3.0f);
+            sdk.draw_rect(PAD, ry + 1.0f, row_w, ROW_H - 2.0f, bg_hov, 4.0f);
         }
 
-        indent := pad + 8.0f + cast(f32) n.depth * 14.0f;
+        for d in 0 .. n.depth {
+            lx := PAD + 12.0f + cast(f32) d * 14.0f;
+            sdk.draw_line(lx, ry + 2.0f, lx, ry + ROW_H - 2.0f, 1.0f, guide);
+        }
+
+        indent := PAD + 8.0f + cast(f32) n.depth * 14.0f;
         if n.is_dir {
-            exp := is_expanded(n.path);
-            sdk.draw_text(indent, ry + 5.0f, "v" if exp else ">", 12.0f, txt_sec);
-            sdk.draw_text(indent + 15.0f, ry + 5.0f, n.name, 13.0f, txt_dir, .Bold);
-            if hov && lclick do clicked_dir = str.temp_copy(n.path);
+            draw_chevron(indent, ry + 8.0f, is_expanded(n.path), txt_sec);
+            draw_folder_glyph(indent + 12.0f, ry + 7.0f, folder_c);
         } else {
-            dot_col := ext_color(n.name);
-            sdk.draw_circle(indent + 4.0f, ry + row_h * 0.5f, 3.2f, dot_col);
-            sdk.draw_text(indent + 15.0f, ry + 5.0f, n.name, 13.0f, dot_col if is_active else sdk.theme_color(.TextPrimary));
-            if hov && lclick do clicked_file = str.temp_copy(n.path);
+            draw_file_glyph(indent + 13.0f, ry + 7.0f, ext_color(n.name));
         }
 
-        ry += row_h;
+        text_x := indent + 28.0f;
+        text_w := more_x - text_x - 4.0f;
+        if text_w < 16.0f do text_w = 16.0f;
+        name_col := txt;
+        if is_active do name_col = accent;
+        sdk.clipped(text_x, ry, text_w, ROW_H) {
+            if n.is_dir || is_active {
+                sdk.draw_text(text_x, ry + 6.0f, n.name, 13.0f, name_col, .Bold);
+            } else {
+                sdk.draw_text(text_x, ry + 6.0f, n.name, 13.0f, name_col);
+            }
+        }
+
+        if hov {
+            dot := txt_sec;
+            if more_hov do dot = accent;
+            cx := more_x + 13.0f;
+            cy := ry + ROW_H * 0.5f;
+            sdk.draw_circle(cx - 5.0f, cy, 1.35f, dot);
+            sdk.draw_circle(cx,        cy, 1.35f, dot);
+            sdk.draw_circle(cx + 5.0f, cy, 1.35f, dot);
+        }
+
+        if tree_live && hov && left_press {
+            if more_hov {
+                menu_path = str.temp_copy(n.path);
+                menu_name = str.temp_copy(n.name);
+                menu_is_dir = n.is_dir;
+                want_menu = true;
+            } elseif n.is_dir {
+                clicked_dir = str.temp_copy(n.path);
+            } else {
+                clicked_file = str.temp_copy(n.path);
+            }
+        }
+        if !dialog_was_open && hov && right_press {
+            menu_path = str.temp_copy(n.path);
+            menu_name = str.temp_copy(n.name);
+            menu_is_dir = n.is_dir;
+            want_menu = true;
+        }
+
+        ry += ROW_H;
+    }
+
+    if vis_count == 0 {
+        empty_msg := "No matching files";
+        if filter.count == 0 do empty_msg = "Workspace is empty";
+        sdk.draw_text(PAD + 10.0f, LIST_Y + 14.0f, empty_msg, 12.5f, txt_sec);
     }
 
     sdk.scroll_end();
 
-    if clicked_dir.count > 0 {
-        toggle_expanded(clicked_dir);
-        rebuild_tree();
-    } elseif clicked_file.count > 0 {
-        if sdk.editor_open(clicked_file, 1, 1) == 0 {
-            sdk.free_str(g_active_path);
-            g_active_path = sdk.copy_str(clicked_file);
-        } else {
-            sdk.notify(.Error, "Could not open file");
+    toolbar_right := (ctx.flags & abi.FRAME_FLAG_HOVERED) != 0 && ctx.mouse_y >= 0.0f && ctx.mouse_y < LIST_Y;
+    if !dialog_was_open && right_press && ((in_list && !row_hit_any) || toolbar_right) {
+        menu_path = "";
+        menu_name = "";
+        menu_is_dir = true;
+        want_menu = true;
+    }
+    if chrome_live && plus_hit {
+        open_menu(ctx.width - PAD - MENU_W, LIST_Y + 2.0f, "", "", true);
+    } elseif want_menu {
+        open_menu(ctx.mouse_x, ctx.mouse_y, menu_path, menu_name, menu_is_dir);
+    }
+
+    if g_menu_open {
+        if menu_was_open && !want_menu && !plus_hit {
+            handle_menu_click(ctx.width, ctx.height, ctx.mouse_x, ctx.mouse_y, left_press);
+        }
+        if g_menu_open do draw_menu(ctx.width, ctx.height, ctx.mouse_x, ctx.mouse_y);
+    }
+
+    if g_dialog != .None {
+        draw_dialog(ctx, dialog_was_open && !dialog_blocked);
+    } elseif tree_live && !want_menu {
+        if clicked_dir.count > 0 {
+            toggle_expanded(clicked_dir);
+            rebuild_tree();
+        } elseif clicked_file.count > 0 {
+            if sdk.editor_open(clicked_file, 1, 1) == 0 {
+                sdk.free_str(g_active_path);
+                g_active_path = sdk.copy_str(clicked_file);
+            } else {
+                sdk.notify(.Error, "Could not open file");
+            }
         }
     }
 }

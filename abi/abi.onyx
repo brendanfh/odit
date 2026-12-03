@@ -498,6 +498,8 @@ DebugState :: struct {
         workspace_file_exists :: (rel_path_ptr: u32, rel_path_len: u32) -> u32 ---
         workspace_delete_file :: (rel_path_ptr: u32, rel_path_len: u32) -> i32 ---
         workspace_mkdir       :: (rel_path_ptr: u32, rel_path_len: u32) -> i32 ---
+        workspace_rename      :: (old_ptr: u32, old_len: u32, new_ptr: u32, new_len: u32) -> i32 ---
+        workspace_remove      :: (rel_path_ptr: u32, rel_path_len: u32) -> i32 ---
 
         editor_get_active_path      :: (out_ptr: u32, out_cap: u32) -> i32 ---
         editor_get_buffer_len       :: () -> i32 ---
