@@ -30,7 +30,6 @@ EditorView :: struct {
     last_version:    u32;
     last_line:       i32;
     last_col:        i32;
-    line_layouts:    [..] LineLayout;
     nav:             NavHistory;
 }
 
@@ -71,7 +70,6 @@ editor_init :: (ed: &EditorView) {
     ed.last_version    = ed.buf.version;
     ed.last_line       = 0;
     ed.last_col        = 0;
-    ed.line_layouts    = make([..] LineLayout);
     nav_init(&ed.nav);
     editor_sync_settings(ed);
 }
