@@ -97,7 +97,9 @@ All coordinates are window-local `(0, 0) .. (ctx.width, ctx.height)` and clipped
 | `65` | `docs_search(query...)` | Live |
 | `66` | `workspace_write_file(rel_path..., data...)` | Live |
 | `67–70` | `editor_insert_text`, `editor_get_selection`, `editor_replace_range`, `editor_save` | Live |
-| `71–73` | `workspace_file_exists`, `workspace_delete_file`, `workspace_mkdir` | Live |
+| `71–75` | `workspace_file_exists`, `workspace_delete_file`, `workspace_mkdir`, `workspace_rename(old..., new...)`, `workspace_remove(rel...)` | Live |
+
+`workspace_rename` moves or renames a file or directory inside the workspace and retargets the open editor buffer when its path is affected. `workspace_remove` deletes a file, or a directory and everything inside it. Both reject absolute paths, `..`, and the workspace root.
 
 ### D. Process, Async HTTP, Compiler & WAT (`80..89`)
 | Opcode | Function | Status |
